@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 func output(_ result: [String: Any]) throws {
     let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
@@ -31,11 +32,15 @@ do {
         switch request.command {
         case "write_readiness":
             try output(ReederAccessibility.readiness())
-        case "edit_article", "open_article", "subscribe_feed", "sync":
+        case "write_capabilities":
+            try output(["ok": true, "sidebar": CGPreflightPostEventAccess()])
+        case "edit_article", "subscribe_feed", "subscribe_in_folder", "edit_sidebar", "sync":
             try await ReederAccessibility.launchForEdit()
             try await output(ReederAccessibility().execute(request))
-        default:
+        case "reconcile_article_read":
             try await output(ReederAccessibility().execute(request))
+        default:
+            throw ControlError(code: "unsupported_command", message: "Unknown Reeder control command.")
         }
     default:
         throw ControlError(code: "usage", message: "Usage: ReederControl [--permission | --inspect]")

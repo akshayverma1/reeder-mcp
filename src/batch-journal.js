@@ -100,7 +100,7 @@ export class BatchJournal {
 
   beginEdit(id, index) {
     if (this.startEdit.run(index, id, ownerId).changes !== 1) {
-      throw new Error("The article batch was interrupted before this edit.");
+      throw new Error("The Reeder batch was interrupted before this edit.");
     }
   }
 
@@ -108,7 +108,7 @@ export class BatchJournal {
     const row = this.find.get(id);
     const results = [...JSON.parse(row.results), result];
     if (this.finishEdit.run(JSON.stringify(results), id, ownerId).changes !== 1) {
-      throw new Error("The article batch could not record this edit.");
+      throw new Error("The Reeder batch could not record this edit.");
     }
   }
 
@@ -118,11 +118,12 @@ export class BatchJournal {
     const actions = JSON.parse(row.actions);
     const results = JSON.parse(row.results);
     for (let index = results.length; index < actions.length; index++) {
-      const { articleId, operation } = actions[index];
+      const { articleId, tagId, operation, url } = actions[index];
       const interruptedEdit = index === row.active_index;
       results.push({
-        articleId, operation, status: interruptedEdit ? "unverified" : "not_started",
-        message: interruptedEdit ? "Check the article before retrying this interrupted edit." : "The batch stopped before this edit."
+        ...(articleId ? { articleId } : {}), ...(url ? { url } : {}), ...(tagId ? { tagId } : {}), operation,
+        status: interruptedEdit ? "unverified" : "not_started",
+        message: interruptedEdit ? "Check Reeder before retrying this interrupted edit." : "The batch stopped before this edit."
       });
     }
     this.finishBatch.run(JSON.stringify(results), reason, id);

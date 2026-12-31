@@ -8,6 +8,7 @@ import { ArticleLedger } from "../src/ledger.js";
 import { Library } from "../src/library.js";
 import { ManagementError, ReederManagement, previewLibraryEdit } from "../src/management.js";
 import { NativeReederController } from "../src/native-control.js";
+import { getStatus } from "../src/status.js";
 import { previewOPML } from "../src/opml.js";
 
 function fixture() {
@@ -129,6 +130,27 @@ test("a batch stops after an unverified mutation and records which edits never s
   assert.equal(writes, 1);
 });
 
+test("a persistent desktop lock or lost grant stops the batch after one rejected request", async () => {
+  for (const stopReason of ["screen_locked", "permission_required"]) {
+    const data = fixture();
+    let calls = 0;
+    const manager = new ReederManagement(adapter(data), {
+      operations: ["set_article_read"],
+      async execute() {
+        calls++;
+        throw new ManagementError("not_dispatched", "The Reeder desktop is unavailable.", { stopReason });
+      }
+    });
+    const action = { operation: "set_article_read", articleId: data.articles[0].id, read: false };
+    const job = await manager.batch([action, action, action], false, "locked");
+    await manager.perform({ ...action, read: true });
+    const result = manager.batchStatus(job.id);
+    assert.equal(result.stopReason, stopReason);
+    assert.deepEqual(result.results.map(item => item.status), ["rejected", "not_started", "not_started"]);
+    assert.equal(calls, 1);
+  }
+});
+
 test("refresh records acceptance separately from upstream completion", async () => {
   const manager = new ReederManagement(adapter(fixture()), {
     operations: [],
@@ -138,7 +160,81 @@ test("refresh records acceptance separately from upstream completion", async () 
   const result = await manager.requestRefresh();
   assert.equal(result.status, "requested");
   assert.equal(result.upstreamCompletion, "unknown");
+  assert.equal(result.accountSync.state, "unknown");
   assert.equal(result.requestedAt, manager.lastRefreshRequestedAt);
+});
+
+test("sync reports before and after timestamps and feed errors without repeating a request", async () => {
+  const data = fixture();
+  for (const account of data.accounts) account.lastSync = 100;
+  data.feeds.push({ id: "feed", title: "Test", accountId: data.accounts[0].id,
+    url: "https://example.test/feed", requestError: true });
+  let requests = 0, snapshots = 0;
+  const provider = { async get(options) {
+    snapshots++;
+    if (snapshots === 2) data.accounts[0].lastSync++;
+    if (snapshots === 3) data.accounts[1].lastSync++;
+    return adapter(data).get(options);
+  } };
+  const manager = new ReederManagement(provider, {
+    async requestRefresh() { requests++; return { status: "requested" }; }
+  }, { refreshWaits: [0, 0, 0] });
+  const result = await manager.requestRefresh();
+  assert.equal(result.status, "requested");
+  assert.equal(requests, 1);
+  assert.equal(snapshots, 3);
+  assert.equal(result.upstreamCompletion, "unknown");
+  assert.equal(result.accountSync.state, "advanced");
+  assert.ok(result.accountSync.accounts.every(a => a.advanced && a.lastSyncAt > a.previousSyncAt));
+  assert.equal(result.accountSync.feedRefresh.state, "errors_recorded");
+  assert.equal(result.accountSync.feedRefresh.feedsWithErrors, 1);
+  const next = await manager.requestRefresh({ waitForAccountSync: false });
+  assert.equal(next.accountSync.state, "not_checked");
+  assert.equal(requests, 2);
+  assert.equal(snapshots, 3);
+});
+
+test("failed or partial sync observations leave upstream completion unknown", async () => {
+  for (const state of ["no_advance_observed", "partially_advanced", "snapshot_stale", "baseline_unavailable"]) {
+    const data = fixture();
+    for (const account of data.accounts) account.lastSync = 100;
+    let calls = 0;
+    const manager = new ReederManagement({ async get(options) {
+      if (state === "baseline_unavailable") throw new Error("private data");
+      if (calls && state === "snapshot_stale") return { status: { stale: true } };
+      if (calls && state === "partially_advanced") data.accounts[0].lastSync++;
+      return adapter(data).get(options);
+    } }, {
+      async requestRefresh() { calls++; return { status: "requested" }; }
+    }, { refreshWaits: [0, 0] });
+    const result = await manager.requestRefresh();
+    assert.equal(result.accountSync.state, state);
+    assert.equal(result.upstreamCompletion, "unknown");
+    assert.equal(calls, 1);
+  }
+});
+
+test("status reflects late account advances without requesting a second sync or trusting old captures", async () => {
+  const data = fixture();
+  for (const account of data.accounts) account.lastSync = 100;
+  let calls = 0, stale = false;
+  const provider = { async get() {
+    return { status: { stale }, library: new Library(data), capturedAt: new Date().toISOString() };
+  } };
+  const manager = new ReederManagement(provider, {
+    async requestRefresh() { calls++; data.accounts[0].lastSync++; return { status: "requested" }; }
+  }, { refreshWaits: [0] });
+  const status = async () => (await getStatus(provider, manager, undefined, [])).reeder.feedRefresh;
+  assert.equal((await manager.requestRefresh()).accountSync.state, "partially_advanced");
+  assert.equal((await status()).sinceRequest.state, "partially_advanced");
+  data.accounts[1].lastSync++;
+  stale = true;
+  assert.equal((await status()).sinceRequest, undefined);
+  stale = false;
+  const later = await status();
+  assert.equal(later.sinceRequest.state, "advanced");
+  assert.equal(later.lastSuccessfulAt, null);
+  assert.equal(calls, 1);
 });
 
 test("an ambiguous dispatch is verified without sending a second mutation", async () => {
@@ -151,6 +247,60 @@ test("an ambiguous dispatch is verified without sending a second mutation", asyn
   const result = await manager.perform({ operation: "set_article_read", articleId: data.articles[0].id, read: false });
   assert.equal(result.status, "unverified");
   assert.equal(writes, 1);
+});
+
+test("only a final fresh comparison may authorize read-state repair after a write", async () => {
+  for (const reason of ["snapshot_unavailable", "snapshot_stale", "verification_failed"]) {
+    const data = fixture();
+    const [article] = data.articles;
+    article.readState = "unread";
+    const calls = [];
+    let reads = 0;
+    const provider = { async get(options) {
+      if (++reads !== 3) return adapter(data).get(options);
+      if (reason === "snapshot_unavailable") throw new Error("private reader detail");
+      if (reason === "snapshot_stale") return { status: { stale: true } };
+      return { status: { stale: false }, library: {
+        managementTargets: () => ({ article() { throw new Error("private comparison detail"); } })
+      } };
+    } };
+    const manager = new ReederManagement(provider, {
+      operations: ["set_article_starred"],
+      async execute() { calls.push("star"); article.starred = true; article.readState = "read"; },
+      async restoreReadingState() { calls.push("restore"); }
+    }, { verificationWaits: [0, 0] });
+    const result = await manager.perform({ operation: "set_article_starred", articleId: article.id, starred: true });
+    assert.equal(result.status, "unverified");
+    assert.equal(result.reason, reason);
+    assert.doesNotMatch(result.message, /private/u);
+    assert.match(result.message, /before trying again/u);
+    assert.deepEqual(calls, ["star"]);
+    assert.equal(reads, 3);
+  }
+});
+
+test("read-state repair declines a changed target or a new duplicate in the latest snapshot", async () => {
+  for (const drift of ["url", "feed", "duplicate"]) {
+    const data = fixture();
+    const [article] = data.articles;
+    const calls = [];
+    const manager = new ReederManagement(adapter(data), {
+      operations: ["set_article_starred"],
+      async execute() {
+        calls.push("star");
+        article.starred = true;
+        article.readState = "unread";
+        if (drift === "url") article.url += "/changed";
+        if (drift === "feed") article.feedId = "other";
+        if (drift === "duplicate") data.articles.push({ ...article, id: "duplicate" });
+      },
+      async restoreReadingState() { calls.push("restore"); }
+    }, { verificationWaits: [0] });
+    const result = await manager.perform({ operation: "set_article_starred", articleId: article.id, starred: true });
+    assert.equal(result.status, "unverified");
+    assert.equal(result.reason, "state_mismatch");
+    assert.deepEqual(calls, ["star"]);
+  }
 });
 
 test("read and unread requests send Booleans to the helper and verify snapshot states", async () => {

@@ -1,13 +1,5 @@
 import AppKit
 import ApplicationServices
-import CryptoKit
-
-struct Locator: Codable {
-    let root: String
-    let index: Int?
-    let path: [Int]
-    let fingerprint: String
-}
 
 struct UIRequest: Decodable {
     struct NavigationReference: Decodable {
@@ -16,67 +8,26 @@ struct UIRequest: Decodable {
     }
 
     let command: String
-    let locator: Locator?
-    let row: Locator?
     let value: String?
-    let action: String?
-    let match: [String]?
-    let area: String?
     let field: String?
     let desired: Bool?
     let originalRead: Bool?
     let isLater: Bool?
     let articleId: String?
     let navigationReference: NavigationReference?
+    let tagEdit: TagEdit?
+    let subscriptionFolder: SubscriptionFolder?
+    let sidebar: SidebarEdit?
 }
 
 extension ReederAccessibility {
-    private static let exposedRoles: Set<String> = [
-        "AXApplication", "AXWindow", "AXSheet", "AXDrawer", "AXDialog", "AXGroup", "AXScrollArea",
-        "AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem", "AXRow", "AXCell", "AXOutline",
-        "AXTable", "AXList", "AXButton", "AXRadioButton", "AXPopUpButton", "AXCheckBox",
-        "AXTextField", "AXSearchField", "AXStaticText", "AXSplitGroup", "AXToolbar", "AXDisclosureTriangle"
-    ]
-
-    private func identifiers(_ node: Element) -> [String] {
+    func identifiers(_ node: Element) -> [String] {
         [node.title, node.string(kAXDescriptionAttribute) ?? "", node.string(kAXIdentifierAttribute) ?? "",
          node.string(kAXHelpAttribute) ?? ""]
     }
 
-    private func fingerprint(_ node: Element) -> String {
-        let value = ([node.role] + identifiers(node) + [node.string(kAXValueAttribute) ?? ""]).joined(separator: "\u{001f}")
-        return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private func root(_ name: String, index: Int?) -> Element? {
-        switch name {
-        case "menu": return element.element(kAXMenuBarAttribute)
-        case "focused": return element.element(kAXFocusedUIElementAttribute)
-        case "window":
-            let windows = element.elements(kAXWindowsAttribute)
-            guard let index, windows.indices.contains(index) else { return nil }
-            return windows[index]
-        default: return nil
-        }
-    }
-
-    private func resolve(_ locator: Locator?) throws -> Element {
-        guard let locator, locator.path.count <= 14, let start = root(locator.root, index: locator.index) else {
-            throw ControlError(code: "changed", message: "The selected Reeder interface is no longer available.")
-        }
-        var current = start
-        for index in locator.path {
-            let children = current.children
-            guard children.indices.contains(index) else {
-                throw ControlError(code: "changed", message: "Reeder's interface changed before the action.")
-            }
-            current = children[index]
-        }
-        guard fingerprint(current) == locator.fingerprint else {
-            throw ControlError(code: "changed", message: "Reeder's interface changed before the action.")
-        }
-        return current
-    }
+    var focused: Element? { element.element(kAXFocusedUIElementAttribute) }
+    private var menuBar: Element? { element.element(kAXMenuBarAttribute) }
 
     private func requireUnlocked() throws {
         guard !Self.screenIsLocked else {
@@ -84,7 +35,7 @@ extension ReederAccessibility {
         }
     }
 
-    private func requireActive() throws {
+    func requireActive() throws {
         try requireUnlocked()
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier else {
             throw ControlError(code: "not_active", message: "Reeder is no longer the active app. No control was pressed.")
@@ -109,7 +60,7 @@ extension ReederAccessibility {
         return window.string(kAXSubroleAttribute) == kAXStandardWindowSubrole ? .ready : .unrecognized
     }
 
-    private func articleWindowIfPresent() throws -> Element? {
+    func articleWindowIfPresent() throws -> Element? {
         let windows = element.elements(kAXWindowsAttribute)
         switch articleWindowState(windows) {
         case .ready: return windows.first
@@ -123,7 +74,7 @@ extension ReederAccessibility {
         }
     }
 
-    private func prepareArticleWindow() async throws {
+    func prepareArticleWindow() async throws {
         try requireUnlocked()
         if running.isHidden {
             _ = running.activate()
@@ -163,15 +114,22 @@ extension ReederAccessibility {
         return first
     }
 
-    private func menuItem(in group: String, matching label: (String) -> Bool) throws -> Element {
-        let groups = root("menu", index: nil)?.children.filter { $0.role == "AXMenuBarItem" && $0.title == group } ?? []
+    func menuItem(in group: String, includeDisabled: Bool = false, matching label: (String) -> Bool) throws -> Element {
+        let groups = menuBar?.children.filter { $0.role == "AXMenuBarItem" && $0.title == group } ?? []
         let matches = groups.flatMap(\.children).flatMap(\.children).filter {
-            $0.role == "AXMenuItem" && $0.boolean(kAXEnabledAttribute) == true && label($0.title)
+            $0.role == "AXMenuItem" && label($0.title) && (includeDisabled || $0.boolean(kAXEnabledAttribute) == true)
         }
         guard groups.count == 1, matches.count == 1, let match = matches.first else {
             throw ControlError(code: "action_unavailable", message: "Reeder did not expose one matching command in the \(group) menu.")
         }
         return match
+    }
+
+    // Subscriptions also has a "Sync" command for a different scope.
+    static let accountSyncCommand = (menu: "Accounts", title: "Sync All")
+
+    func accountSyncItem() throws -> Element {
+        try menuItem(in: Self.accountSyncCommand.menu, includeDisabled: true) { $0 == Self.accountSyncCommand.title }
     }
 
     private static let subscriptionSearch: [CGRect] = [
@@ -190,26 +148,29 @@ extension ReederAccessibility {
         CGRect(x: 0, y: 0, width: 50, height: 36),
         CGRect(x: 264, y: 0, width: 50, height: 36)
     ]
-    private static let destructiveConfirmation: [CGRect] = [
+    static let destructiveConfirmation: [CGRect] = [
         CGRect(x: 0, y: 0, width: 232, height: 41),
         CGRect(x: 0, y: 48, width: 232, height: 41)
     ]
 
-    private var usesMappedDialogs: Bool {
+    var usesMappedDialogs: Bool {
         guard let appURL = running.bundleURL, let bundle = Bundle(url: appURL) else { return false }
         return bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String == "5060003"
     }
 
-    private func matchingDialog(over window: Element, layout: [CGRect], anchor: Int) -> (Element, [Element])? {
+    func matchingDialog(over window: Element, layout: [CGRect], anchor: Int, scrollableRows: Bool = false) -> (Element, [Element])? {
         let windows = element.elements(kAXWindowsAttribute)
         guard windows.count == 2, windows[1] == window, windows[0].string(kAXSubroleAttribute) == kAXDialogSubrole,
               let windowFrame = window.frame else { return nil }
         let dialog = windows[0]
         let buttons = dialog.children
-        guard buttons.count == layout.count, let origin = buttons[anchor].frame?.origin else { return nil }
-        for (button, expected) in zip(buttons, layout) {
+        guard buttons.count == layout.count, buttons.indices.contains(anchor),
+              let origin = buttons[anchor].frame?.origin else { return nil }
+        for (index, button) in buttons.enumerated() {
+            let expected = layout[index]
+            let canScroll = scrollableRows && index < anchor
             guard button.role == "AXButton", button.actions == [kAXPressAction],
-                  let actual = button.frame, windowFrame.contains(actual),
+                  let actual = button.frame, windowFrame.contains(actual) || canScroll,
                   abs(actual.minX - origin.x - expected.minX) <= 1,
                   abs(actual.minY - origin.y - expected.minY) <= 1,
                   abs(actual.width - expected.width) <= 1, abs(actual.height - expected.height) <= 1 else { return nil }
@@ -217,14 +178,67 @@ extension ReederAccessibility {
         return (dialog, buttons)
     }
 
-    private func subscribeFeed(_ value: String?) async throws -> [String: Any] {
-        guard usesMappedDialogs else {
-            throw ControlError(code: "action_unavailable", message: "Automatic subscribing requires the verified Reeder Classic 5.6 build.")
+    // These two custom editors omit their text fields from AXChildren.
+    // A Reeder-only hit test finds the actual AXTextField, even when unfocused.
+    // Never click the point or accept a field from another dialog.
+    func mappedField(in dialog: Element, origin: CGPoint, offset: CGRect) -> Element? {
+        let expected = offset.offsetBy(dx: origin.x, dy: origin.y)
+        var hit: AXUIElement?
+        guard dialog.frame?.contains(expected) == true,
+              AXUIElementCopyElementAtPosition(element.reference, Float(expected.midX), Float(expected.midY), &hit) == .success,
+              let hit else { return nil }
+        let field = Element(reference: hit)
+        guard field.role == "AXTextField", field.string(kAXSubroleAttribute) != "AXSecureTextField",
+              field.element(kAXWindowAttribute) == dialog, field.boolean(kAXEnabledAttribute) != false,
+              field.actions.contains(kAXConfirmAction), let frame = field.frame,
+              abs(frame.minX - expected.minX) <= 1, abs(frame.minY - expected.minY) <= 1,
+              abs(frame.width - expected.width) <= 1, abs(frame.height - expected.height) <= 1 else { return nil }
+        return field
+    }
+
+    func fillMappedField(_ input: Element, value: String, previous: String = "") async throws {
+        try requireActive()
+        try input.set(kAXFocusedAttribute, to: kCFBooleanTrue)
+        try await Task.sleep(for: .milliseconds(150))
+        try requireActive()
+        guard focused == input, (input.string(kAXValueAttribute) ?? "") == previous else {
+            throw ControlError(code: "changed", message: "Reeder's text field changed while receiving focus.")
         }
-        guard let value, value.count <= 2048, let url = URL(string: value), url.scheme == "https",
-              url.fragment == nil, normalized(url) != nil else {
-            throw ControlError(code: "unsupported_input", message: "Use a direct HTTPS feed URL.")
+        try input.set(kAXValueAttribute, to: value as CFString)
+        try await Task.sleep(for: .milliseconds(150))
+        try requireActive()
+        guard focused == input, input.string(kAXValueAttribute) == value else {
+            throw ControlError(code: "changed", message: "Reeder did not accept the exact requested name.")
         }
+    }
+
+    private func subscribeInFolder(_ folder: SubscriptionFolder, window: Element, original: Element) async throws {
+        func editor() -> Element? {
+            guard let (dialog, buttons) = matchingDialog(over: window, layout: folder.layout,
+                        anchor: folder.count + 1, scrollableRows: true), dialog == original,
+                  let origin = buttons[folder.count + 1].frame?.origin,
+                  let input = mappedField(in: dialog, origin: origin,
+                      offset: CGRect(x: 25, y: 96, width: 264, height: 23)),
+                  input.string(kAXPlaceholderValueAttribute) == "New Folder…" else { return nil }
+            return input
+        }
+        for wait in [200, 300, 500, 750] {
+            try await Task.sleep(for: .milliseconds(wait))
+            if editor() != nil { break }
+        }
+        try requireActive()
+        guard let field = editor() else {
+            throw ControlError(code: "changed", message: "The subscription folder picker did not match the current folder list. No name was entered.")
+        }
+        try await fillMappedField(field, value: folder.name)
+        guard editor() == field else {
+            throw ControlError(code: "changed", message: "Reeder's folder picker changed before subscribing.")
+        }
+        try requireActive()
+        try field.perform(kAXConfirmAction)
+    }
+
+    func feedsWindow() async throws -> Element {
         try await prepareArticleWindow()
         if !running.isActive {
             _ = running.activate()
@@ -234,11 +248,24 @@ extension ReederAccessibility {
         try menuItem(in: "Accounts") {
             $0.split(whereSeparator: \.isNewline).contains { $0.trimmingCharacters(in: .whitespaces) == "Feeds" }
         }.perform(kAXPressAction)
-        try await Task.sleep(for: .milliseconds(350))
+        try await Task.sleep(for: .milliseconds(550))
         try requireActive()
         guard let window = try articleWindowIfPresent() else {
             throw ControlError(code: "action_unavailable", message: "Reeder did not open the built-in Feeds account.")
         }
+        return window
+    }
+
+    private func subscribeFeed(_ value: String?, folder: SubscriptionFolder?) async throws -> [String: Any] {
+        guard usesMappedDialogs else {
+            throw ControlError(code: "action_unavailable", message: "Automatic subscribing requires the verified Reeder Classic 5.6 build.")
+        }
+        guard let value, value.count <= 2048, let url = URL(string: value), url.scheme == "https",
+              url.fragment == nil, normalized(url) != nil else {
+            throw ControlError(code: "unsupported_input", message: "Use a direct HTTPS feed URL.")
+        }
+        try folder?.validate()
+        let window = try await feedsWindow()
         try menuItem(in: "Subscriptions") { $0 == "Add Subscription…" }.perform(kAXPressAction)
 
         var search: Element?
@@ -250,13 +277,13 @@ extension ReederAccessibility {
             }
         }
         try requireActive()
-        guard let search, let input = root("focused", index: nil), input.role == "AXTextField",
+        guard let search, let input = focused, input.role == "AXTextField",
               input.string(kAXPlaceholderValueAttribute) == "Feed or Site URL",
               input.element(kAXWindowAttribute) == search else {
             throw ControlError(code: "action_unavailable", message: "Reeder did not open the mapped feed URL search field. No subscription was added.")
         }
         try input.set(kAXValueAttribute, to: value as CFString)
-        guard input.string(kAXValueAttribute) == value, root("focused", index: nil) == input else {
+        guard input.string(kAXValueAttribute) == value, focused == input else {
             throw ControlError(code: "changed", message: "Reeder did not keep the exact feed URL selected.")
         }
         try input.perform(kAXConfirmAction)
@@ -265,11 +292,16 @@ extension ReederAccessibility {
             try await Task.sleep(for: .milliseconds(wait))
             try requireActive()
             if let (dialog, buttons) = matchingDialog(over: window, layout: Self.singleSubscriptionResult, anchor: 3),
-               dialog == search, root("focused", index: nil) == dialog,
+               dialog == search, focused == dialog,
                buttons.allSatisfy({ $0.boolean(kAXEnabledAttribute) == true }) {
                 // Reeder selects the sole result of the confirmed direct feed URL.
                 // Keep result selection, Add to Folder, and Subscribe distinct.
-                try buttons[2].perform(kAXPressAction)
+                if let folder {
+                    try buttons[1].perform(kAXPressAction)
+                    try await subscribeInFolder(folder, window: window, original: dialog)
+                } else {
+                    try buttons[2].perform(kAXPressAction)
+                }
                 return ["ok": true]
             }
         }
@@ -308,7 +340,7 @@ extension ReederAccessibility {
 
     private func copyArticleURL(matching expected: URL) async throws -> Element {
         try requireActive()
-        guard let window = try articleWindowIfPresent(), let menu = root("menu", index: nil) else {
+        guard let window = try articleWindowIfPresent(), let menu = menuBar else {
             throw ControlError(code: "changed", message: "Reeder's article window or menu became unavailable.")
         }
         let share = menu.children.filter { $0.role == "AXMenuBarItem" && $0.title == "Share" }
@@ -465,11 +497,91 @@ extension ReederAccessibility {
         return true
     }
 
+    private func applyTags(_ edit: TagEdit, in window: Element, isLater: Bool) async throws {
+        try requireActive()
+        let rows = try edit.rows()
+        guard try articleWindowIfPresent() == window else {
+            throw ControlError(code: "changed", message: "The article window changed before opening Tags.")
+        }
+        _ = try collectionControl(in: window, isLater: isLater)
+        try menuItem(in: "Item") { $0 == "Tags…" }.perform(kAXPressAction)
+
+        func editor() -> (Element, Element, [Element])? {
+            guard let (dialog, buttons) = matchingDialog(over: window, layout: edit.layout, anchor: edit.catalog.count, scrollableRows: true),
+                  let field = focused, field.role == "AXTextField",
+                  field.element(kAXWindowAttribute) == dialog,
+                  field.string(kAXPlaceholderValueAttribute) == "New Tag…",
+                  let anchor = buttons[edit.catalog.count].frame, let input = field.frame,
+                  abs(input.minX - anchor.minX - 25) <= 1, abs(input.minY - anchor.minY - 70) <= 1,
+                  abs(input.width - 264) <= 1, abs(input.height - 23) <= 1,
+                  buttons.allSatisfy({ $0.boolean(kAXEnabledAttribute) == true }) else { return nil }
+            return (dialog, field, buttons)
+        }
+
+        for wait in [150, 250, 400, 600] {
+            try await Task.sleep(for: .milliseconds(wait))
+            if editor() != nil { break }
+        }
+        try requireActive()
+        guard let (dialog, field, buttons) = editor(), (field.string(kAXValueAttribute) ?? "").isEmpty else {
+            throw ControlError(code: "changed", message: "Reeder’s Tags panel did not match the account catalog. No tag was selected.")
+        }
+        func verify(_ value: String = "") throws {
+            try requireActive()
+            guard let (current, input, controls) = editor(), current == dialog, input == field,
+                  controls == buttons, (field.string(kAXValueAttribute) ?? "") == value else {
+                throw ControlError(code: "changed", message: "The Tags panel changed before the edit could be saved.")
+            }
+        }
+
+        // The rows are staged. One Save or one confirmed name commits the
+        // entire selection. Do not retry either action after sending it.
+        do {
+            for index in rows {
+                try verify()
+                try buttons[index].perform(kAXPressAction)
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            if let title = edit.assign {
+                try verify()
+                try field.set(kAXValueAttribute, to: title as CFString)
+                try verify(title)
+            } else {
+                try verify()
+            }
+        } catch {
+            if running.isActive, !Self.screenIsLocked, let (current, input, controls) = editor(),
+               current == dialog, input == field, controls == buttons {
+                try buttons[edit.catalog.count].perform(kAXPressAction)
+                try await Task.sleep(for: .milliseconds(400))
+            }
+            throw error
+        }
+        if edit.assign != nil {
+            try field.perform(kAXConfirmAction)
+        } else {
+            try buttons[edit.catalog.count + 1].perform(kAXPressAction)
+        }
+        for wait in [150, 250, 400, 600] {
+            try await Task.sleep(for: .milliseconds(wait))
+            if element.elements(kAXWindowsAttribute) == [window] { return }
+        }
+        throw ControlError(code: "action_failed", message: "The Tags panel stayed open after Save. The change was not sent again.")
+    }
+
     private func editArticle(_ request: UIRequest, url: URL) async throws -> [String: Any] {
-        guard let field = request.field, ["read", "starred", "readLater"].contains(field),
-              let desired = request.desired, let isLater = request.isLater,
-              field != "readLater" || desired != isLater else {
+        guard let field = request.field, ["read", "starred", "readLater", "tags"].contains(field),
+              (field == "tags") == (request.tagEdit != nil), request.desired != nil || field == "tags",
+              let isLater = request.isLater,
+              field != "readLater" || request.desired != isLater else {
             throw ControlError(code: "unsupported_input", message: "A desired article state in the appropriate collection is required.")
+        }
+        let desired = request.desired == true
+        if let edit = request.tagEdit {
+            guard usesMappedDialogs else {
+                throw ControlError(code: "unsupported_input", message: "Tag editing requires the mapped Reeder Classic 5.6 build.")
+            }
+            _ = try edit.rows()
         }
         let removesSavedCopy = field == "readLater" && !desired
         let preserve = field != "read" && !removesSavedCopy
@@ -478,55 +590,55 @@ extension ReederAccessibility {
         }
 
         let window: Element
-        if request.command == "edit_article" {
-            if preserve && request.originalRead == false {
-                // Check that identity verification can preserve the clipboard before
-                // opening an unread article, which may change its read state.
-                _ = try preserveClipboard(.general)
+        if preserve && request.originalRead == false {
+            // Check that identity verification can preserve the clipboard before
+            // opening an unread article, which may change its read state.
+            _ = try preserveClipboard(.general)
+        }
+        var referenceURL: URL?
+        if let reference = request.navigationReference {
+            guard field == "read", reference.id != request.articleId,
+                  let candidate = URL(string: reference.url),
+                  let address = normalized(candidate), address != normalized(url) else {
+                throw ControlError(code: "unsupported_input", message: "A different article is required to verify navigation to a shared link.")
             }
-            var referenceURL: URL?
-            if let reference = request.navigationReference {
-                guard field == "read", reference.id != request.articleId,
-                      let candidate = URL(string: reference.url),
-                      let address = normalized(candidate), address != normalized(url) else {
-                    throw ControlError(code: "unsupported_input", message: "A different article is required to verify navigation to a shared link.")
-                }
-                referenceURL = candidate
+            referenceURL = candidate
+        }
+        // Verify a usable window before opening a link, which can mark it read.
+        try await prepareArticleWindow()
+        do {
+            if let reference = request.navigationReference, let referenceURL {
+                // A shared web URL could verify a stale selection. First establish
+                // a distinct selection, then require the URL to change after the
+                // exact Reeder article link is opened.
+                try await openArticle(reference.id)
+                let referenceWindow = try await openedArticleWindow(matching: referenceURL)
+                _ = try collectionControl(in: referenceWindow, isLater: isLater)
+                _ = try uniqueButton(in: referenceWindow, labels: ["Mark as Unread"])
             }
-            // Verify a usable window before opening a link, which can mark it read.
-            try await prepareArticleWindow()
-            do {
-                if let reference = request.navigationReference, let referenceURL {
-                    // A shared web URL could verify a stale selection. First establish
-                    // a distinct selection, then require the URL to change after the
-                    // exact Reeder article link is opened.
-                    try await openArticle(reference.id)
-                    let referenceWindow = try await openedArticleWindow(matching: referenceURL)
-                    _ = try collectionControl(in: referenceWindow, isLater: isLater)
-                    _ = try uniqueButton(in: referenceWindow, labels: ["Mark as Unread"])
-                }
-                try await openArticle(request.articleId)
-                window = try await openedArticleWindow(matching: url)
-            } catch {
-                // Navigation can change read status even if verification later fails.
-                throw ControlError(code: "read_state_unverified", message: error.localizedDescription)
-            }
-        } else {
-            window = try await copyArticleURL(matching: url)
+            try await openArticle(request.articleId)
+            window = try await openedArticleWindow(matching: url)
+        } catch {
+            // Navigation can change read status even if verification later fails.
+            throw ControlError(code: "read_state_unverified", message: error.localizedDescription)
         }
 
         var actionError: Error?
         do {
-            try applyArticleState(in: window, field: field, desired: desired, isLater: isLater)
+            if let edit = request.tagEdit {
+                try await applyTags(edit, in: window, isLater: isLater)
+            } else {
+                try applyArticleState(in: window, field: field, desired: desired, isLater: isLater)
+            }
             if removesSavedCopy {
                 for wait in [50, 100, 200, 350] {
                     try await Task.sleep(for: .milliseconds(wait))
                     if articleWindowState(element.elements(kAXWindowsAttribute)) == .dialog {
                         try requireActive()
-                        guard request.command == "edit_article", usesMappedDialogs,
+                        guard usesMappedDialogs,
                               let (dialog, buttons) = matchingDialog(
                                 over: window, layout: Self.destructiveConfirmation, anchor: 0),
-                              root("focused", index: nil) == dialog,
+                              focused == dialog,
                               buttons.allSatisfy({ $0.boolean(kAXEnabledAttribute) == true }) else {
                             throw ControlError(
                                 code: "confirmation_required",
@@ -560,73 +672,9 @@ extension ReederAccessibility {
         if let actionError {
             // Even if the button was never pressed, opening the article may
             // have changed its read state. Require a fresh snapshot check.
-            if request.command == "edit_article" {
-                throw ControlError(code: "read_state_unverified", message: actionError.localizedDescription)
-            }
-            throw actionError
+            throw ControlError(code: "read_state_unverified", message: actionError.localizedDescription)
         }
         return ["ok": true, "readStateRestored": restored]
-    }
-
-    private func inventory(_ allowed: [String]?, area: String?) -> [String: Any] {
-        let allowed = allowed.map(Set.init)
-        var entries: [[String: Any]] = []
-        var scanned = 0
-        let limit = area == "menu" ? 380 : 240
-        func walk(_ node: Element, root: String, index: Int?, path: [Int], parent: String) {
-            guard path.count <= 9, scanned < limit else { return }
-            let role = node.role
-            guard role != "AXTextArea", role != "AXImage" else { return }
-            scanned += 1
-            if role == "AXWebArea" {
-                // Only compare the page identity. Do not traverse the rendered article.
-                let pageTitle = node.title
-                let pageURL = (node.value(kAXURLAttribute) as? URL)?.absoluteString
-                let matches = [pageTitle, pageURL ?? ""].filter { allowed?.contains($0) == true }
-                if !matches.isEmpty { entries.append(["role": role, "names": matches]) }
-                return
-            }
-            let isInput = role == "AXTextField" || role == "AXSearchField"
-            if Self.exposedRoles.contains(role), !isInput || node.string(kAXSubroleAttribute) != "AXSecureTextField" {
-                let identified = identifiers(node)
-                let textValue = node.string(kAXValueAttribute) ?? ""
-                let names = Array(Set(identified.filter { !$0.isEmpty })).sorted()
-                let details = ([role] + identified + [textValue]).joined(separator: "\u{001f}")
-                let hash = SHA256.hash(data: Data(details.utf8)).map { String(format: "%02x", $0) }.joined()
-                let locator = Locator(root: root, index: index, path: path, fingerprint: hash)
-                let locatorData = try? JSONEncoder().encode(locator)
-                let address = locatorData.flatMap { try? JSONSerialization.jsonObject(with: $0) }
-                let safeNames = allowed.map { set in names.filter { set.contains($0) } } ?? names
-                let safeValue = isInput ? "" : (allowed.map { $0.contains(textValue) ? textValue : "" } ?? textValue)
-                if let address {
-                    entries.append([
-                        "locator": address, "role": role, "names": safeNames,
-                        "text": safeValue, "parentRole": parent, "actions": node.actions,
-                        "subrole": node.string(kAXSubroleAttribute) ?? "",
-                        "enabled": node.boolean(kAXEnabledAttribute) != false,
-                        "selected": node.boolean(kAXSelectedAttribute) as Any? ?? NSNull()
-                    ])
-                }
-            }
-            for (offset, child) in node.children.enumerated() where scanned < limit {
-                walk(child, root: root, index: index, path: path + [offset], parent: role)
-            }
-        }
-        if area == "menu" {
-            if let menu = root("menu", index: nil) { walk(menu, root: "menu", index: nil, path: [], parent: "") }
-        } else if area == "focused" {
-            if let focused = root("focused", index: nil) {
-                walk(focused, root: "focused", index: nil, path: [], parent: "")
-            }
-        } else {
-            for (index, window) in element.elements(kAXWindowsAttribute).prefix(4).enumerated() {
-                walk(window, root: "window", index: index, path: [], parent: "")
-            }
-        }
-        if let focused = root("focused", index: nil), ["AXMenu", "AXMenuItem"].contains(focused.role) {
-            walk(focused, root: "focused", index: nil, path: [], parent: "")
-        }
-        return ["ok": true, "entries": entries, "active": running.isActive, "hidden": running.isHidden]
     }
 
     func windowReadiness() -> [String: Any] {
@@ -636,23 +684,20 @@ extension ReederAccessibility {
 
     func execute(_ request: UIRequest) async throws -> [String: Any] {
         switch request.command {
-        case "inventory":
-            return inventory(request.match, area: request.area)
-        case "activate":
-            if !running.isActive { _ = running.activate() }
+        case "edit_sidebar":
+            guard let edit = request.sidebar else {
+                throw ControlError(code: "unsupported_input", message: "A verified subscription or folder is required.")
+            }
+            try await editSidebar(edit)
             return ["ok": true]
-        case "subscribe_feed":
-            return try await subscribeFeed(request.value)
-        case "open_article":
-            try await openArticle(request.value)
-            return ["ok": true]
-        case "verify_article", "change_article", "edit_article":
+        case "subscribe_feed", "subscribe_in_folder":
+            guard (request.command == "subscribe_in_folder") == (request.subscriptionFolder != nil) else {
+                throw ControlError(code: "unsupported_input", message: "The subscription command does not match the requested folder.")
+            }
+            return try await subscribeFeed(request.value, folder: request.subscriptionFolder)
+        case "edit_article":
             guard let value = request.value, let url = URL(string: value), normalized(url) != nil else {
                 throw ControlError(code: "unsupported_input", message: "A verifiable article URL is required.")
-            }
-            if request.command == "verify_article" {
-                _ = try await copyArticleURL(matching: url)
-                return ["ok": true]
             }
             return try await editArticle(request, url: url)
         case "reconcile_article_read":
@@ -675,67 +720,23 @@ extension ReederAccessibility {
                 try await Task.sleep(for: .milliseconds(250))
             }
             try requireActive()
-            let matches = root("menu", index: nil)?.descendants(maxDepth: 5, limit: 400)
-                .filter { $0.role == "AXMenuItem" && $0.title == "Sync All Accounts" && $0.boolean(kAXEnabledAttribute) == true } ?? []
-            guard matches.count == 1, let sync = matches.first else {
-                throw ControlError(code: "action_unavailable", message: "Reeder's Sync All Accounts command is unavailable.")
+            guard let window = try articleWindowIfPresent() else {
+                throw ControlError(code: "action_unavailable", message: "Reeder has no window available for syncing.")
             }
-            try sync.perform(kAXPressAction)
-            return ["ok": true, "status": "requested"]
-        case "cancel_dialog":
-            try requireActive()
-            let windows = element.elements(kAXWindowsAttribute)
-            guard windows.count == 2, let dialog = windows.first else {
-                throw ControlError(code: "changed", message: "A single Reeder dialog could not be identified.")
+            // A scheduled sync can temporarily disable the command. Wait
+            // before pressing it. A press, including an uncertain one, ends
+            // this loop and is never replayed.
+            for wait in [0, 300, 750, 1500, 2500] {
+                if wait > 0 { try await Task.sleep(for: .milliseconds(wait)) }
+                try requireActive()
+                guard try articleWindowIfPresent() == window, contextMenu(in: window) == nil else { break }
+                let sync = try accountSyncItem()
+                if sync.boolean(kAXEnabledAttribute) != true { continue }
+                try requireActive()
+                try sync.perform(kAXPressAction)
+                return ["ok": true, "status": "requested"]
             }
-            if let close = dialog.element(kAXCloseButtonAttribute) {
-                try close.perform(kAXPressAction)
-                return ["ok": true]
-            }
-            // Escape is sent only to the verified foreground Reeder process.
-            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: false) else {
-                throw ControlError(code: "action_failed", message: "Could not cancel the Reeder dialog.")
-            }
-            down.postToPid(running.processIdentifier)
-            up.postToPid(running.processIdentifier)
-            return ["ok": true]
-        case "action":
-            try requireActive()
-            let element = try resolve(request.locator)
-            let allowed: Set<String> = [kAXPressAction, kAXShowMenuAction, kAXPickAction, kAXCancelAction, kAXConfirmAction]
-            guard let action = request.action, allowed.contains(action) else {
-                throw ControlError(code: "unsupported_action", message: "The requested accessibility action is unavailable.")
-            }
-            try element.perform(action)
-            return ["ok": true]
-        case "select":
-            try requireActive()
-            let container = try resolve(request.locator)
-            let row = try resolve(request.row)
-            guard ["AXOutline", "AXTable", "AXList"].contains(container.role),
-                  row.role == "AXRow", container.children.contains(row) || container.elements(kAXRowsAttribute).contains(row) else {
-                throw ControlError(code: "selection_changed", message: "The verified Reeder row is no longer in its list.")
-            }
-            try container.set(kAXSelectedRowsAttribute, to: [row.reference] as CFArray)
-            guard container.elements(kAXSelectedRowsAttribute) == [row] else {
-                throw ControlError(code: "selection_changed", message: "Reeder did not select exactly the intended row.")
-            }
-            return ["ok": true]
-        case "input":
-            try requireActive()
-            let control = try resolve(request.locator)
-            guard ["AXTextField", "AXSearchField"].contains(control.role),
-                  control.string(kAXSubroleAttribute) != "AXSecureTextField",
-                  let value = request.value, value.count <= 2048,
-                  !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-                throw ControlError(code: "unsupported_input", message: "The requested Reeder input is unavailable.")
-            }
-            try control.set(kAXValueAttribute, to: value as CFString)
-            guard control.string(kAXValueAttribute) == value else {
-                throw ControlError(code: "input_changed", message: "Reeder did not accept the exact input.")
-            }
-            return ["ok": true]
+            throw ControlError(code: "action_unavailable", message: "Reeder's Sync All command stayed unavailable. No sync was requested.")
         default:
             throw ControlError(code: "unsupported_command", message: "Unknown Reeder control command.")
         }

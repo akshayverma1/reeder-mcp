@@ -51,16 +51,23 @@ try {
   const { tools } = await client.listTools();
   const read = await client.callTool({ name: 'get_account_summary', arguments: {} });
   let error;
+  let writes;
   if (read.isError || read.structuredContent?.snapshot?.stale !== false) {
     error = 'The remote MCP could not provide a fresh local snapshot.';
   } else if (tools.some(tool => tool.name === 'get_status')) {
     const status = await client.callTool({ name: 'get_status', arguments: {} });
     const value = status.structuredContent;
+    writes = value?.writes;
     if (status.isError || value?.snapshot?.state !== 'available' || !value.reeder || !value.tunnel) {
       error = 'The remote MCP status check did not report an available local snapshot.';
     }
   }
-  console.log(JSON.stringify(error ? { error } : tools.map(tool => tool.name).sort()));
+  console.log(JSON.stringify(error ? { error } : {
+    tools: tools.map(tool => tool.name).sort(), busy: writes?.busy === true,
+    readiness: writes?.uiReadiness, sidebar: writes?.sidebar,
+    writeListMatches: JSON.stringify(tools.filter(t => t.annotations?.readOnlyHint === false).map(t => t.name).sort()) ===
+      JSON.stringify(writes?.tools?.sort())
+  }));
 } catch {
   console.log(JSON.stringify({ error: 'The desktop probe could not authenticate or discover MCP tools.' }));
 } finally {
@@ -101,9 +108,9 @@ def check_service():
                     result = reply.read_text()
                     if result.endswith("\n"):
                         reported = json.loads(result)
-                        if isinstance(reported, dict):
+                        if "error" in reported:
                             raise RuntimeError(reported["error"])
-                        return set(reported)
+                        return reported
                 time.sleep(0.2)
         finally:
             subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{probe_label}"], check=True)
@@ -116,6 +123,57 @@ def put(source, destination, scratch):
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, scratch)
     scratch.replace(destination)
+
+def requested_helpers():
+    helpers = []
+    if "control" in sys.argv[2:]:
+        helpers.append(("Reeder MCP Control.app", "ReederControl", "native/control/build.sh"))
+    if "reader" in sys.argv[2:]:
+        helpers.append(("Reeder Snapshot Reader.app", "ReederSnapshotReader", "native/build.sh"))
+    return helpers
+
+def check_helper(app):
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", app], check=True)
+    details = subprocess.run(["/usr/bin/codesign", "-dv", app], text=True, capture_output=True, check=True)
+    if "Signature=adhoc" not in details.stderr.splitlines():
+        raise RuntimeError(f"{app.name} uses a signing identity. Rebuild with that identity on the server.")
+
+def build_helpers(stage):
+    changes = []
+    for name, executable, script in requested_helpers():
+        app = build / name
+        candidate = stage / "build" / name
+        binary = Path("build") / name / "Contents/MacOS" / executable
+        if not (root / binary).is_file() or (root / binary).resolve() != root / binary:
+            raise RuntimeError(f"Expected an installed, regular {name} executable before updating it.")
+        check_helper(app)
+        if script == "native/build.sh":
+            # The reader build independently verifies the pinned source archive.
+            cache = build / "realm-core-5.23.9.tar.gz"
+            if cache.is_file() and not cache.is_symlink():
+                candidate.parent.mkdir(exist_ok=True)
+                shutil.copy2(cache, candidate.parent / cache.name)
+            if (stage / "native/Reader.entitlements").read_bytes() != (root / "native/Reader.entitlements").read_bytes():
+                raise RuntimeError("Reader entitlements changed. Review them on the server before replacing the helper.")
+        subprocess.run(["/bin/bash", script], cwd=stage, check=True)
+        check_helper(candidate)
+        if (app / "Contents/Info.plist").read_bytes() != (candidate / "Contents/Info.plist").read_bytes():
+            raise RuntimeError(f"{name} metadata changed. Review the new app on the server before installing it.")
+        changes.append(binary)
+    return changes
+
+def verify_deployment(before, after):
+    if set(before["tools"]) - set(after["tools"]):
+        raise RuntimeError("The deployment lost previously installed MCP tools.")
+    if not after["writeListMatches"]:
+        raise RuntimeError("The server's reported writes differ from the tools available over MCP.")
+    if before.get("readiness") not in (None, "disabled"):
+        if after.get("readiness") in (None, "disabled", "unknown", "permission_required"):
+            raise RuntimeError("Reeder control is no longer available. Check the installed helper and its permission.")
+        if "control" in sys.argv[2:] and after.get("sidebar") not in ("available", "event_access_required"):
+            raise RuntimeError("The updated Reeder helper did not answer its capability check.")
+        if before.get("sidebar") == "available" and after.get("sidebar") != "available":
+            raise RuntimeError("The updated helper lost its existing sidebar access.")
 
 def deploy():
     with (build / "deploy.lock").open("a") as lock:
@@ -146,15 +204,19 @@ def deploy():
                     ):
                         changes.append(path)
 
-            if not changes:
+            if not changes and not requested_helpers():
                 print("Remote source is already up to date.", flush=True)
                 return
             print("Files to update:", *(str(path) for path in changes), sep="\n  ", flush=True)
+            for name, _, _ in requested_helpers():
+                print(f"Rebuild and verify {name}", flush=True)
             if sys.argv[1] != "apply":
                 print("Preview only. Pass --apply to deploy.")
                 return
 
             before = check_service()
+            if before["busy"]:
+                raise RuntimeError("A Reeder write is in progress. Wait for the active edit or batch to finish.")
             dependencies = any(path.name in {"package.json", "package-lock.json"} for path in changes)
             if dependencies:
                 npm_env = {**os.environ, "PATH": str(node.parent) + ":/usr/bin:/bin:/usr/sbin:/sbin"}
@@ -163,6 +225,9 @@ def deploy():
             else:
                 (stage / "node_modules").symlink_to(root / "node_modules", target_is_directory=True)
             subprocess.run([node, "--test", *sorted((stage / "test").glob("*.test.js"))], cwd=stage, check=True)
+            changes.extend(build_helpers(stage))
+            if check_service()["busy"]:
+                raise RuntimeError("A Reeder write started during the build. No updates were installed.")
 
             backup = work / "previous"
             saved_modules = work / "node_modules"
@@ -176,14 +241,14 @@ def deploy():
                         shutil.copy2(target, previous)
                     put(stage / path, target, work / "install")
                     installed.append(path)
+                for name, _, _ in requested_helpers():
+                    check_helper(build / name)
                 if dependencies:
                     (root / "node_modules").rename(saved_modules)
                     (stage / "node_modules").rename(root / "node_modules")
                 restart()
                 after = check_service()
-                article_writes = {"set_article_read", "set_article_starred", "set_article_read_later"}
-                if (before & article_writes) != (after & article_writes):
-                    raise RuntimeError("The deployment changed availability of the configured article write tools.")
+                verify_deployment(before, after)
             except BaseException:
                 try:
                     for path in reversed(installed):
@@ -196,7 +261,11 @@ def deploy():
                             (root / "node_modules").rename(work / "failed-modules")
                         saved_modules.rename(root / "node_modules")
                     restart()
-                    check_service()
+                    restored = check_service()
+                    if set(before["tools"]) != set(restored["tools"]):
+                        raise RuntimeError("Restored tool discovery differs from the original service.")
+                    for name, _, _ in requested_helpers():
+                        check_helper(build / name)
                 except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                     recovery = Path(tempfile.mkdtemp(prefix="recovery-", dir=build))
                     for path in (backup, saved_modules):
@@ -206,8 +275,10 @@ def deploy():
                 print("Deployment failed. Previous source and service restored.", file=sys.stderr)
                 raise
             print("Deployed. Authenticated snapshot and tool discovery passed.")
-            if any(path.parts[0] == "native" for path in changes):
-                print("Native source was copied. Rebuild the affected helper separately when ready.")
+            if "control" not in sys.argv[2:] and any(path.parts[:2] == ("native", "control") for path in changes):
+                print("Control source updated. Use --with-control to rebuild the installed helper.")
+            if "reader" not in sys.argv[2:] and any(path.parent == Path("native") and path.suffix in {".h", ".mm"} for path in changes):
+                print("Reader source updated. Use --with-reader to rebuild the installed helper.")
 
 try:
     deploy()
@@ -221,6 +292,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", help="SSH destination, such as user@your-mac")
     parser.add_argument("--apply", action="store_true", help="Test and install; by default only preview changes")
+    parser.add_argument("--with-control", action="store_true", help="Also update an existing ad-hoc signed Reeder control helper")
+    parser.add_argument("--with-reader", action="store_true", help="Also update an existing ad-hoc signed snapshot reader")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     names = subprocess.check_output(
@@ -238,6 +311,10 @@ def main():
             if source_file and path.is_file() and path.resolve() == path:
                 output.add(path, arcname=name, recursive=False)
     command = "/usr/bin/python3 -c " + shlex.quote(REMOTE) + (" apply" if args.apply else " preview")
+    if args.with_control:
+        command += " control"
+    if args.with_reader:
+        command += " reader"
     return subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", args.host, command],
         input=archive.getvalue()

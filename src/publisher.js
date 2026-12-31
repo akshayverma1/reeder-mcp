@@ -34,6 +34,13 @@ function publicURL(value) {
   return url;
 }
 
+// This checks syntax only. Revalidate DNS and every response or redirect
+// immediately before sending a new subscription to Reeder.
+export function isPublicFeedCandidate(value) {
+  try { return publicURL(value).href === value; }
+  catch { return false; }
+}
+
 export function publicIPv4(records) {
   if (!records.length || records.some(({ address }) => isIP(address) !== 4 || blocked.check(address))) {
     throw new Error("The host does not resolve exclusively to public IPv4 addresses.");

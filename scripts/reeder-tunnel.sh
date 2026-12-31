@@ -66,11 +66,15 @@ case "${1:-}" in
     export CONTROL_PLANE_API_KEY REEDER_MCP_AUTHORIZATION
     CONTROL_PLANE_API_KEY="$("$credentials" runtime)"
     REEDER_MCP_AUTHORIZATION="Bearer $("$credentials" local)"
+    health_port="${REEDER_TUNNEL_HEALTH_PORT:-38472}"
+    # Doctor opens a test listener while the real service may still be
+    # running. Let macOS pick an available loopback port for its check.
+    if [[ "$1" == doctor ]]; then health_port=0; fi
     options=(--control-plane.tunnel-id "$tunnel_id"
       --mcp.server-url="http://127.0.0.1:${REEDER_MCP_PORT:-38471}/mcp"
       --mcp.extra-headers="Authorization: env:REEDER_MCP_AUTHORIZATION"
       --mcp.discovery-extra-headers="Authorization: env:REEDER_MCP_AUTHORIZATION"
-      --mcp.oauth-discovery=disabled --health.listen-addr="127.0.0.1:${REEDER_TUNNEL_HEALTH_PORT:-38472}")
+      --mcp.oauth-discovery=disabled --health.listen-addr="127.0.0.1:$health_port")
     if [[ "$1" == doctor ]]; then
       exec "${REEDER_TUNNEL_CLIENT:-tunnel-client}" doctor "${options[@]}" --explain
     fi

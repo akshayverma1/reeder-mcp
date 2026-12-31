@@ -19,6 +19,10 @@ export class ArticleLedger {
         actor TEXT NOT NULL DEFAULT 'unknown'
       );
       CREATE INDEX IF NOT EXISTS article_events_article ON article_events(article_id, id);
+      CREATE INDEX IF NOT EXISTS article_events_time ON article_events(observed_at);
+      CREATE TABLE IF NOT EXISTS observed_article_tags (
+        article_id TEXT PRIMARY KEY, tag_ids TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS publisher_text (
         url TEXT PRIMARY KEY, fetched_at INTEGER NOT NULL, result TEXT NOT NULL
       );
@@ -27,7 +31,14 @@ export class ArticleLedger {
         account_id TEXT, feed_id TEXT, url TEXT, published_at TEXT
       );
     `);
-    this.find = this.db.prepare("SELECT * FROM observed_articles WHERE id = ?");
+    this.find = this.db.prepare(`
+      SELECT o.*, t.tag_ids FROM observed_articles o LEFT JOIN observed_article_tags t ON t.article_id = o.id
+      WHERE o.id = ?
+    `);
+    this.saveTags = this.db.prepare(`
+      INSERT INTO observed_article_tags VALUES (?, ?)
+      ON CONFLICT(article_id) DO UPDATE SET tag_ids = excluded.tag_ids
+    `);
     this.save = this.db.prepare(`
       INSERT INTO observed_articles VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
@@ -59,6 +70,15 @@ export class ArticleLedger {
         for (const field of changes) {
           this.event.run(article.id, field, previous[field], JSON.stringify(article[field]), capturedAt);
         }
+        // Older histories have no tag baseline. Learn it on the first
+        // capture without recording an assignment that may predate tracking.
+        if (article.tagIds) {
+          const tags = JSON.stringify(article.tagIds);
+          if (previous?.tag_ids !== tags) {
+            if (previous?.tag_ids != null) this.event.run(article.id, "tagIds", previous.tag_ids, tags, capturedAt);
+            this.saveTags.run(article.id, tags);
+          }
+        }
         if (!previous || changes.length) this.save.run(article.id, first, ...fields.map(field => JSON.stringify(article[field])));
         if (archiveMetadata && !this.archived.get(article.id)) {
           const item = archiveMetadata(article.id);
@@ -77,7 +97,7 @@ export class ArticleLedger {
     this.confirm.run(articleId, field, JSON.stringify(previous), JSON.stringify(current), startedAt, capturedAt);
   }
 
-  history({ articleId, after = 0, limit = 50 }) {
+  history({ articleId, after = 0, limit = 50 } = {}) {
     const where = articleId ? "id > ? AND article_id = ?" : "id > ?";
     const parameters = articleId ? [after, articleId] : [after];
     const rows = this.db.prepare(`SELECT * FROM article_events WHERE ${where} ORDER BY id LIMIT ?`)
@@ -88,6 +108,59 @@ export class ArticleLedger {
       observedAt: row.observed_at, actor: row.actor
     }));
     return { events, nextAfter: rows.length > limit ? events.at(-1).sequence : null };
+  }
+
+  readingPatterns({ changedFrom, changedBefore, accountId, feedId, actor, timeZone = "UTC" } = {}) {
+    const end = changedBefore ? Date.parse(changedBefore) : Date.now() + 1;
+    const start = changedFrom ? Date.parse(changedFrom) : end - 30 * 86_400_000;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) {
+      throw new Error("Use valid dates with changedFrom before changedBefore.");
+    }
+    let local;
+    try {
+      local = new Intl.DateTimeFormat("en-US", { weekday: "short", hour: "2-digit", hourCycle: "h23", timeZone });
+    } catch {
+      throw new Error("Use a valid time zone such as UTC or Europe/Paris.");
+    }
+    const from = new Date(start).toISOString();
+    const before = new Date(end).toISOString();
+    const rows = this.db.prepare(`
+      SELECT e.field, e.previous, e.current, e.actor, e.observed_at
+      FROM article_events e LEFT JOIN article_archive a ON a.id = e.article_id
+      WHERE e.observed_at >= ? AND e.observed_at < ?
+        AND (? IS NULL OR a.account_id = ?) AND (? IS NULL OR a.feed_id = ?)
+        AND (? IS NULL OR e.actor = ?)
+      ORDER BY e.observed_at
+    `).iterate(from, before, accountId ?? null, accountId ?? null, feedId ?? null, feedId ?? null, actor ?? null, actor ?? null);
+    const counts = () => ({ markedRead: 0, markedUnread: 0, uncertainReadChanges: 0, starred: 0, unstarred: 0,
+      saved: 0, removedFromReadLater: 0, tagChanges: 0 });
+    const byActor = { mcp: counts(), unknown: counts() };
+    const days = new Map(), hours = new Map();
+    let total = 0;
+    for (const row of rows) {
+      const current = JSON.parse(row.current);
+      let event;
+      if (row.field === "readState") {
+        event = current === "unknown" || JSON.parse(row.previous) === "unknown" ? "uncertainReadChanges" :
+          current === "read" ? "markedRead" : "markedUnread";
+      } else if (row.field === "starred") event = current ? "starred" : "unstarred";
+      else if (row.field === "readLater") event = current ? "saved" : "removedFromReadLater";
+      else if (row.field === "tagIds") event = "tagChanges";
+      else throw new Error("A reading history field was not recognized.");
+      const parts = local.formatToParts(new Date(row.observed_at));
+      const day = parts.find(p => p.type === "weekday").value;
+      const hour = Number(parts.find(p => p.type === "hour").value);
+      if (!days.has(day)) days.set(day, counts());
+      if (!hours.has(hour)) hours.set(hour, counts());
+      byActor[row.actor][event]++;
+      days.get(day)[event]++;
+      hours.get(hour)[event]++;
+      total++;
+    }
+    return { changedFrom: from, changedBefore: before, timeZone, total, byActor,
+      byWeekday: [...days].map(([weekday, data]) => ({ weekday, ...data })),
+      byHour: [...hours].sort(([a], [b]) => a - b).map(([hour, data]) => ({ hour, ...data })),
+      basis: "Observed changes only. Sync and automatic marking can affect times and counts. Unknown actors cannot be attributed to a person." };
   }
 
   searchArchive({ query, limit = 25, accountId }) {

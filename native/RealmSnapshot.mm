@@ -1,8 +1,10 @@
 #import "RealmSnapshot.h"
+#include "ReadState.h"
 #include <realm/group.hpp>
 #include <realm/link_view.hpp>
 #include <cmath>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using realm::ConstTableRef;
@@ -48,7 +50,10 @@ id dateValue(double value)
 
 struct StreamMetadata {
     NSDictionary<NSString *, NSString *> *titles;
-    NSSet<NSString *> *listedFeeds;
+    NSDictionary<NSString *, NSString *> *listedTypes;
+    NSDictionary<NSString *, NSString *> *links;
+    NSDictionary<NSString *, NSNumber *> *unreadCounts;
+    NSDictionary<NSString *, NSNumber *> *requestErrors;
 };
 
 StreamMetadata readStreams(const realm::Group& group)
@@ -58,16 +63,44 @@ StreamMetadata readStreams(const realm::Group& group)
     const size_t titleColumn = column(streams, "title", realm::type_String);
     const size_t typeColumn = column(streams, "representedObjectType", realm::type_String);
     const size_t listedColumn = column(streams, "listed", realm::type_Bool);
+    const size_t linkColumn = column(streams, "link", realm::type_String);
+    const size_t unreadColumn = column(streams, "unreadCount", realm::type_Int);
+    const size_t dataColumn = column(streams, "data", realm::type_LinkList);
+    const auto data = streams->get_link_target(dataColumn);
+    if (!data || data->get_name() != "class_ObjectData")
+        throw std::runtime_error("Unexpected Reeder stream metadata table");
+    const size_t dataKey = column(data, "key", realm::type_String);
+    const size_t dataValue = column(data, "value", realm::type_String);
     auto titles = [NSMutableDictionary<NSString *, NSString *> dictionary];
-    auto listedFeeds = [NSMutableSet<NSString *> set];
+    auto listedTypes = [NSMutableDictionary<NSString *, NSString *> dictionary];
+    auto links = [NSMutableDictionary<NSString *, NSString *> dictionary];
+    auto unreadCounts = [NSMutableDictionary<NSString *, NSNumber *> dictionary];
+    auto requestErrors = [NSMutableDictionary<NSString *, NSNumber *> dictionary];
     for (size_t row = 0; row < streams->size(); ++row) {
         NSString *key = text(streams->get_string(idColumn, row));
         titles[key] = text(streams->get_string(titleColumn, row));
-        if (streams->get_bool(listedColumn, row) && [text(streams->get_string(typeColumn, row)) isEqualToString:@"Feed"]) {
-            [listedFeeds addObject:key];
+        if (streams->get_bool(listedColumn, row)) {
+            listedTypes[key] = text(streams->get_string(typeColumn, row));
+            links[key] = text(streams->get_string(linkColumn, row));
+            if ([listedTypes[key] isEqualToString:@"Feed"]) {
+                unreadCounts[key] = @(streams->get_int(unreadColumn, row));
+                // Reeder's Feed Issues panel omits empty request-error values.
+                // Keep only the flag. Error messages can contain private URLs.
+                auto entries = streams->get_linklist(dataColumn, row);
+                bool hasError = false;
+                for (size_t index = 0; index < entries->size(); ++index) {
+                    const size_t entry = entries->get(index).get_index();
+                    if (entry >= data->size()) throw std::runtime_error("Invalid feed metadata link");
+                    if (data->get_string(dataKey, entry) == "request-error" && data->get_string(dataValue, entry).size()) {
+                        hasError = true;
+                        break;
+                    }
+                }
+                requestErrors[key] = @(hasError);
+            }
         }
     }
-    return {titles, listedFeeds};
+    return {titles, listedTypes, links, unreadCounts, requestErrors};
 }
 
 NSDictionary *readLibrary(const realm::Group& group)
@@ -87,14 +120,17 @@ NSDictionary *readLibrary(const realm::Group& group)
     const size_t userID = column(users, "id", realm::type_String);
     const size_t userTitle = column(users, "title", realm::type_String);
     const size_t userDeleted = column(users, "deleted", realm::type_Bool);
+    const size_t userLastSync = column(users, "lastSync", realm::type_Timestamp);
     const size_t serviceLink = column(users, "service", realm::type_Link);
     const size_t serviceTitle = column(services, "title", realm::type_String);
     auto accounts = [NSMutableArray array];
     for (size_t row = 0; row < users->size(); ++row) {
         if (users->get_bool(userDeleted, row)) continue;
+        const auto sync = users->get_timestamp(userLastSync, row);
         [accounts addObject:@{
             @"id": text(users->get_string(userID, row)),
             @"title": text(users->get_string(userTitle, row)),
+            @"lastSync": sync.is_null() ? NSNull.null : dateValue(sync.get_seconds()),
             @"service": linkID(users, serviceLink, row, services, serviceTitle)
         }];
     }
@@ -109,7 +145,9 @@ NSDictionary *readLibrary(const realm::Group& group)
         [subscriptions addObject:@{
             @"id": key, @"accountId": linkID(feeds, feedUser, row, users, userID),
             @"title": streams.titles[key] ?: @"", @"url": text(feeds->get_string(feedURL, row)),
-            @"active": @([streams.listedFeeds containsObject:key])
+            @"siteURL": streams.links[key] ?: @"",
+            @"requestError": streams.requestErrors[key] ?: NSNull.null,
+            @"active": @([streams.listedTypes[key] isEqualToString:@"Feed"])
         }];
     }
 
@@ -119,6 +157,7 @@ NSDictionary *readLibrary(const realm::Group& group)
     auto collections = [NSMutableArray array];
     for (size_t row = 0; row < folders->size(); ++row) {
         NSString *key = text(folders->get_string(folderID, row));
+        if (![streams.listedTypes[key] isEqualToString:@"Folder"]) continue;
         auto links = folders->get_linklist(folderFeeds, row);
         auto ids = [NSMutableArray arrayWithCapacity:links->size()];
         for (size_t index = 0; index < links->size(); ++index) {
@@ -139,6 +178,8 @@ NSDictionary *readLibrary(const realm::Group& group)
     auto categories = [NSMutableArray array];
     for (size_t row = 0; row < tags->size(); ++row) {
         NSString *key = text(tags->get_string(tagID, row));
+        // Removing the last member can leave an unlisted tag in class_Tag.
+        if (![streams.listedTypes[key] isEqualToString:@"Tag"]) continue;
         auto links = tags->get_linklist(tagItems, row);
         auto ids = [NSMutableArray arrayWithCapacity:links->size()];
         for (size_t index = 0; index < links->size(); ++index) {
@@ -168,18 +209,36 @@ NSDictionary *readLibrary(const realm::Group& group)
     const size_t fullText = column(items, "fullContent", realm::type_String);
     const size_t html = column(items, "htmlContent", realm::type_String);
     const size_t content = column(items, "content", realm::type_String);
+    // Corroborate unfamiliar states only within a single active feed in
+    // this capture. Never borrow an account-wide count or a different feed.
+    std::vector<std::int64_t> counted(feeds->size(), 0);
+    for (size_t row = 0; row < items->size(); ++row) {
+        if (items->get_bool(deleted, row) || items->is_null_link(itemFeed, row)) continue;
+        const size_t feed = items->get_link(itemFeed, row);
+        if (feed >= feeds->size()) throw std::runtime_error("Invalid article-to-feed link");
+        if (items->is_null_link(itemUser, row) || feeds->is_null_link(feedUser, feed) ||
+            items->get_link(itemUser, row) != feeds->get_link(feedUser, feed)) {
+            counted[feed] = -1;
+        } else if (counted[feed] >= 0 && reeder::readState(items->get_int(unread, row)) == reeder::ReadState::unread) {
+            ++counted[feed];
+        }
+    }
     auto articles = [NSMutableArray arrayWithCapacity:items->size()];
     for (size_t row = 0; row < items->size(); ++row) {
         if (items->get_bool(deleted, row)) continue;
         const auto flag = items->get_int(unread, row);
-        // Reeder's native control offered "Mark as Unread" for flags 3, 7 and 32.
-        // Flag 7 was also observed after marking the selected article read again.
-        const bool isRead = flag == 0 || flag == 3 || flag == 7 || flag == 32;
-        NSString *state = flag == 1 ? @"unread" : (isRead ? @"read" : @"unknown");
+        id source = linkID(items, itemFeed, row, feeds, feedID);
+        auto decoded = reeder::readState(flag);
+        if (decoded == reeder::ReadState::unknown && source != NSNull.null) {
+            NSNumber *listed = streams.unreadCounts[source];
+            if (listed) decoded = reeder::readState(flag, listed.longLongValue, counted.at(items->get_link(itemFeed, row)));
+        }
+        NSString *state = decoded == reeder::ReadState::unread ? @"unread" :
+                          decoded == reeder::ReadState::read ? @"read" : @"unknown";
         [articles addObject:@{
             @"id": text(items->get_string(itemID, row)),
             @"accountId": linkID(items, itemUser, row, users, userID),
-            @"feedId": linkID(items, itemFeed, row, feeds, feedID),
+            @"feedId": source,
             @"pageTitle": text(items->get_string(title, row)),
             @"author": text(items->get_string(author, row)),
             @"summary": text(items->get_string(summary, row)),

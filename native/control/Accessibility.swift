@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import IOKit.pwr_mgt
 
 struct ControlError: LocalizedError {
     let code: String
@@ -108,8 +109,36 @@ struct ReederAccessibility {
     }
 
     static var screenIsLocked: Bool {
-        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
-        return session?["CGSSessionScreenIsLocked"] as? Bool == true
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
+        return session["CGSSessionScreenIsLocked"] as? Bool == true
+    }
+
+    // On a sleeping display macOS can report a locked session until the
+    // display wakes, even when it requires no login. Only an explicit edit
+    // can request a wake. This never dismisses a login screen.
+    static func requireEditableDesktop(
+        locked: () -> Bool = { screenIsLocked },
+        requestWake: () throws -> Void = requestDisplayWake,
+        waits: [Int] = [150, 300, 550, 900, 1100]
+    ) async throws {
+        guard locked() else { return }
+        try requestWake()
+        for wait in waits {
+            try await Task.sleep(for: .milliseconds(wait))
+            if !locked() { return }
+        }
+        throw ControlError(code: "locked", message: "The Mac running Reeder still reports a locked desktop after a display wake request. No command was sent to Reeder.")
+    }
+
+    private static func requestDisplayWake() throws {
+        var assertion = IOPMAssertionID(kIOPMNullAssertionID)
+        let status = IOPMAssertionDeclareUserActivity(
+            "Explicit Reeder edit or refresh" as CFString, kIOPMUserActiveRemote, &assertion)
+        guard status == kIOReturnSuccess else {
+            throw ControlError(code: "locked", message: "macOS could not wake the display for this Reeder request (\(status)).")
+        }
+        // This is a single activity notification, not a persistent
+        // prevent-sleep assertion. macOS expires it on its own idle timer.
     }
 
     static func readiness() throws -> [String: Any] {
@@ -120,12 +149,10 @@ struct ReederAccessibility {
     }
 
     static func launchForEdit() async throws {
-        guard !screenIsLocked else {
-            throw ControlError(code: "locked", message: "Unlock the Mac running Reeder before requesting an edit or sync.")
-        }
         guard trusted() else {
             throw ControlError(code: "permission", message: "Allow Reeder MCP Control to control Reeder in System Settings.")
         }
+        try await requireEditableDesktop()
         guard application == nil else { return }
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
             throw ControlError(code: "closed", message: "Install Reeder Classic on the Mac running the MCP.")
@@ -174,7 +201,8 @@ struct ReederAccessibility {
             "Search", "Find", "Find…", "Filter", "All Items", "Unread", "Starred", "Read Later",
             "Add", "Add Feed", "Add Feed…", "Add Subscription", "Add Subscription…", "Subscribe",
             "New Folder", "New Folder…", "Edit Feed", "Edit Feed…", "Edit Folder", "Unsubscribe",
-            "Unsubscribe…", "Sync All Accounts", "Copy Link", "Copy Article Link", "Mark as Read",
+            "Unsubscribe…", Self.accountSyncCommand.menu, Self.accountSyncCommand.title,
+            "Copy Link", "Copy Article Link", "Mark as Read",
             "Mark as Unread", "Toggle Unread", "Toggle Starred", "Star", "Unstar", "Add to Read Later",
             "Remove from Read Later", "Move to Folder", "Delete Folder", "Remove Folder"
         ]

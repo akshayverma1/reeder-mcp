@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
-import { ManagementError } from "./management.js";
+import { ManagementError, validTitle } from "./edit-guards.js";
 import { isExactPublicFeed } from "./publisher.js";
 
 const run = promisify(execFile);
@@ -32,7 +32,9 @@ export function nativeControl(app) {
           if (!result.ok) {
             const code = ["permission", "closed", "locked", "not_active", "changed", "unsupported_action",
               "action_unavailable", "unsupported_input"].includes(result.code) ? "not_dispatched" : "control_failed";
-            throw new ManagementError(code, result.message || "Reeder did not accept the operation.");
+            const stopReason = result.code === "locked" ? "screen_locked" :
+              result.code === "permission" ? "permission_required" : undefined;
+            throw new ManagementError(code, result.message || "Reeder did not accept the operation.", { stopReason });
           }
           return result;
         }
@@ -54,8 +56,28 @@ const fields = {
   set_article_read_later: "readLater"
 };
 
+const tagActions = ["set_article_tags", "create_tag", "rename_tag", "delete_tag", "merge_tags"];
+const sidebarActions = ["move_feed", "rename_feed", "remove_feed", "rename_folder", "remove_empty_folder", "delete_folder"];
+
+function supportsTagEdit(command) {
+  if (command.steps) return command.steps.length > 0 && command.steps.every(supportsTagEdit);
+  const { article, tagEdit, isLater, account, uniqueURL } = command;
+  if (!article?.url || !uniqueURL || article.readState === "unknown" || !tagEdit ||
+      account?.service !== (isLater ? "Read Later" : "Feeds")) return false;
+  const { catalog, assign, toggle } = tagEdit;
+  if (assign !== undefined && !validTitle(assign)) return false;
+  if (catalog.length > 250 || !catalog.every(validTitle) ||
+      new Set(catalog.map(s => s.normalize("NFC").toLowerCase())).size !== catalog.length) return false;
+  if (!toggle.length) return assign !== undefined;
+  if (toggle.length > 40 || !toggle.every(s => catalog.includes(s))) return false;
+  const sorted = [...catalog].sort((a, b) => a.toLowerCase() < b.toLowerCase() ? -1 : 1);
+  const natural = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  return sorted.every((name, i) => i === 0 || natural.compare(sorted[i - 1], name) < 0);
+}
+
 export class NativeReederController {
-  operations = [...Object.keys(fields), "add_feed"];
+  operations = [...Object.keys(fields), "add_feed", "create_folder", ...tagActions, ...sidebarActions];
+  #sidebarState = "unknown";
 
   constructor(app, control = nativeControl(app), verifyFeed = isExactPublicFeed) {
     this.control = control;
@@ -74,20 +96,66 @@ export class NativeReederController {
     }
   }
 
+  async capabilities() {
+    try {
+      const result = await this.control({ command: "write_capabilities" }, { timeoutMs: 3000 });
+      this.#sidebarState = result.sidebar === true ? "available" :
+        result.sidebar === false ? "event_access_required" : "unknown";
+    } catch {
+      this.#sidebarState = "unknown";
+    }
+    return { sidebar: this.#sidebarState, sidebarTools: sidebarActions };
+  }
+
   requestRefresh() {
     return this.control({ command: "sync" });
   }
 
   supports(command) {
+    if (command.sidebar) {
+      const { catalog, siblings, title, assign } = command.sidebar;
+      return this.#sidebarState === "available" && !command.blocked &&
+        command.account.service === "Feeds" && command.account.title === "Feeds" && validTitle(title) &&
+        catalog.length <= 250 && catalog.every(validTitle) && siblings.length <= 1000 &&
+        (assign === undefined || validTitle(assign));
+    }
+    if (sidebarActions.includes(command.operation)) return false;
+    if (tagActions.includes(command.operation)) return supportsTagEdit(command);
+    if (command.operation === "create_folder") return false;
     if (command.operation !== "add_feed") return this.operations.includes(command.operation);
-    return command.folder === null && command.account?.service === "Feeds" &&
-      command.account.title === "Feeds" && command.url.startsWith("https://");
+    const choice = command.subscriptionFolder;
+    return command.account?.service === "Feeds" && command.account.title === "Feeds" &&
+      command.url.startsWith("https://") && !command.ambiguousFolder &&
+      (!command.folder || (choice?.name === command.folder.title && command.folder.accountId === command.account.id)) &&
+      (!choice || (validTitle(choice.name) && Number.isInteger(choice.count) && choice.count >= 0 && choice.count <= 250));
   }
 
   validate(command) {
+    if (command.sidebar) {
+      if (command.blocked) throw new ManagementError("not_dispatched", command.blocked);
+      if (this.#sidebarState !== "available") {
+        throw new ManagementError("not_dispatched", "The Reeder helper cannot open sidebar menus with its current macOS access. No edit was attempted.");
+      }
+      if (!this.supports(command)) {
+        throw new ManagementError("not_dispatched", "This sidebar edit requires the built-in Feeds account and unambiguous names.");
+      }
+      return;
+    }
+    if (tagActions.includes(command.operation)) {
+      if (!command.article && command.operation === "create_tag") {
+        throw new ManagementError("not_dispatched", "Choose the first article for this tag. Reeder hides tags without articles.");
+      }
+      if (!command.tagEdit || !supportsTagEdit(command)) {
+        throw new ManagementError("not_dispatched", "Tag editing needs a unique article URL, a known read state, and an unambiguous tag list in Feeds or Read Later.");
+      }
+      return;
+    }
+    if (command.operation === "create_folder") {
+      throw new ManagementError("not_dispatched", "Choose a first feed for the folder. Reeder hides folders without subscriptions.");
+    }
     if (command.operation === "add_feed") {
       if (!this.supports(command)) {
-        throw new ManagementError("not_dispatched", "Automatic subscribing needs a direct HTTPS feed at the top level of Reeder’s built-in Feeds account.");
+        throw new ManagementError("not_dispatched", "Automatic subscribing needs a direct HTTPS feed in the built-in Feeds account and an unambiguous folder name or top level.");
       }
       return;
     }
@@ -108,12 +176,26 @@ export class NativeReederController {
   }
 
   async execute(command) {
+    if (command.sidebar) await this.capabilities();
     this.validate(command);
+    if (command.sidebar) {
+      await this.control({ command: "edit_sidebar", sidebar: command.sidebar }, { timeoutMs: 30_000 });
+      return;
+    }
+    if (command.tagEdit) {
+      const { article, tagEdit, isLater } = command;
+      await this.control({
+        command: "edit_article", articleId: article.id, value: article.url, field: "tags",
+        originalRead: article.readState === "read", isLater, tagEdit
+      }, { timeoutMs: 20_000 });
+      return;
+    }
     if (command.operation === "add_feed") {
       if (!await this.verifyFeed(command.url)) {
         throw new ManagementError("not_dispatched", "Use a reachable public RSS or Atom URL that returns the feed directly. Check the website subscription preview for the final feed URL.");
       }
-      await this.control({ command: "subscribe_feed", value: command.url });
+      await this.control({ command: command.subscriptionFolder ? "subscribe_in_folder" : "subscribe_feed", value: command.url,
+        ...(command.subscriptionFolder ? { subscriptionFolder: command.subscriptionFolder } : {}) }, { timeoutMs: 20_000 });
       return;
     }
     const field = fields[command.operation];

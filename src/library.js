@@ -22,8 +22,11 @@ const link = id.nullable();
 export const isReadLaterAccount = id => id?.startsWith("ReadLater/") === true;
 const entity = z.object({ id, title: z.string() });
 const librarySchema = z.object({
-  accounts: z.array(entity.extend({ service: z.string().nullable() })),
-  feeds: z.array(entity.extend({ accountId: link, url: z.string(), active: z.boolean().default(true) })),
+  accounts: z.array(entity.extend({ service: z.string().nullable(), lastSync: z.number().nullable().default(null) })),
+  feeds: z.array(entity.extend({
+    accountId: link, url: z.string(), siteURL: z.string().optional(), active: z.boolean().default(true),
+    requestError: z.boolean().nullable().default(null)
+  })),
   folders: z.array(entity.extend({ accountId: link, feedIds: z.array(id) })),
   tags: z.array(entity.extend({ accountId: link, articleIds: z.array(id) })),
   articles: z.array(z.object({
@@ -160,10 +163,10 @@ function safeURL(value) {
   }
 }
 
-function iso(seconds) {
+function iso(seconds, label = "article") {
   if (seconds === null) return null;
   const date = new Date(seconds * 1000);
-  if (!Number.isFinite(date.getTime())) throw new Error("Snapshot contains an invalid article date");
+  if (!Number.isFinite(date.getTime())) throw new Error(`Snapshot contains an invalid ${label} date`);
   return date.toISOString();
 }
 
@@ -243,6 +246,7 @@ export class Library {
     }
     const { accounts, feeds, folders, tags, articles } = parsed.data;
     this.#accounts = toIndex(accounts, "account");
+    for (const account of accounts) iso(account.lastSync, "account sync");
     this.#feeds = toIndex(feeds, "feed");
     this.#activeFeeds = new Map(feeds.filter(feed => feed.active && !isReadLaterAccount(feed.accountId) &&
       (feed.accountId === null || this.#accounts.has(feed.accountId))).map(feed => [feed.id, feed]));
@@ -302,11 +306,26 @@ export class Library {
     if (accountId && !this.#accounts.has(accountId)) throw new Error("Account not found in the current snapshot");
   }
 
+  accountSync() {
+    return Array.from(this.#accounts.values(), account => ({
+      accountId: account.id, lastSyncAt: iso(account.lastSync)
+    }));
+  }
+
+  feedRequestErrors() {
+    // Some providers cannot report upstream failures. Even complete coverage
+    // with no recorded error is not evidence of a successful refresh.
+    const checked = [...this.#activeFeeds.values()].filter(feed => feed.requestError !== null);
+    if (!checked.length) return {};
+    const feedsWithErrors = checked.filter(feed => feed.requestError).length;
+    return { state: feedsWithErrors ? "errors_recorded" : "unknown", feedsWithErrors, feedsChecked: checked.length };
+  }
+
   accountSummary() {
     return {
       totals: { accounts: this.#accounts.size, feeds: this.#activeFeeds.size, ...counts(this.#articles) },
       accounts: Array.from(this.#accounts.values(), account => ({
-        id: account.id, title: plain(account.title), service: plain(account.service) || null,
+        id: account.id, title: plain(account.title), service: plain(account.service) || null, lastSyncAt: iso(account.lastSync),
         feeds: Array.from(this.#activeFeeds.values()).filter(feed => feed.accountId === account.id).length,
         ...counts(this.#articles.filter(article => article.accountId === account.id))
       }))
@@ -414,7 +433,8 @@ export class Library {
     return {
       feeds: feeds.map(feed => ({
         ...feed, retainedArticles: 0, newestRetainedPublicationAt: null, lastArticleObservedAt: null,
-        ...summaries.get(feed.id), upstreamRefresh: "unknown"
+        ...summaries.get(feed.id),
+        upstreamRefresh: this.#activeFeeds.get(feed.id).requestError === true ? "error_recorded" : "unknown"
       })),
       duplicateGroups: [...groups.values()].filter(group => group.length > 1)
     };
@@ -474,6 +494,7 @@ export class Library {
   observedArticles() {
     return this.#articles.map(article => ({
       id: article.id, readState: article.readState, starred: article.starred,
+      tagIds: [...new Set(this.#tagIDsByArticle.get(article.id))].sort(),
       readLater: isReadLaterAccount(article.accountId) || this.#laterByURL.has(safeURL(article.url)) || article.readLater === true
     }));
   }
@@ -494,6 +515,8 @@ export class Library {
       folder: id => this.#folders.get(id) ?? null,
       tag: id => this.#tags.get(id) ?? null,
       tags: () => [...this.#tags.values()],
+      articleStates: () => new Map(this.#articles.map(({ id, accountId, feedId, readState, starred, readLater }) =>
+        [id, { accountId, feedId, readState, starred, readLater, tagIds: this.#tagIDsByArticle.get(id) ?? [] }])),
       article: id => {
         const item = this.#articlesByID.get(id);
         if (!item) return null;
@@ -526,5 +549,27 @@ export class Library {
       readEventTimesAvailable: false,
       discoveryTimesAvailable: this.firstObserved.size > 0
     };
+  }
+
+  feedEngagement(filters = {}) {
+    const perFeed = new Map();
+    for (const item of this.#matching(filters)) {
+      if (!this.#activeFeeds.has(item.feedId)) continue;
+      const group = perFeed.get(item.feedId) ?? [];
+      group.push(item);
+      perFeed.set(item.feedId, group);
+    }
+    const percent = (part, total) => total ? Math.round(1000 * part / total) / 10 : null;
+    const feeds = [...perFeed].map(([feedId, items]) => {
+      const feed = this.#activeFeeds.get(feedId);
+      const stats = counts(items);
+      const saved = items.filter(a => a.readLater === true || this.#laterByURL.has(safeURL(a.url))).length;
+      const tagged = items.filter(a => this.#tagIDsByArticle.has(a.id)).length;
+      return { feedId, title: plain(feed.title), accountId: feed.accountId, ...stats, saved, tagged,
+        readPercentOfKnown: percent(stats.read, stats.read + stats.unread),
+        starredPercent: percent(stats.starred, items.length), taggedPercent: percent(tagged, items.length),
+        savedPercent: percent(saved, items.length) };
+    }).sort((a, b) => b.articles - a.articles || ascendingID(a.feedId, b.feedId));
+    return { feeds, basis: "Active feeds with matching retained articles. Read percentages exclude unknown states. Marks can include automated edits." };
   }
 }

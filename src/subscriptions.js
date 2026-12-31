@@ -1,6 +1,7 @@
 import { isReadLaterAccount } from "./library.js";
 import { ManagementError, normalizeFeedURL, previewTargetEdit } from "./management.js";
-import { discoverFeeds } from "./publisher.js";
+import { discoverFeeds, isPublicFeedCandidate } from "./publisher.js";
+import { validTitle } from "./edit-guards.js";
 import { previewOPML } from "./opml.js";
 
 function subscriptionAccount(targets, accountId) {
@@ -154,4 +155,58 @@ export function previewSubscriptionCleanup(library, { accountId, edits }) {
   return { accountId, state: results.some(result => result.status === "rejected") ? "has_rejections" : "preview",
     results, layout: { folders: placements, feeds: targets.feeds().map(({ id, title }) => ({ id, title })),
       topLevelFeedIds: [...feeds.keys()].filter(id => !placed.has(id)) } };
+}
+
+// A website can advertise several different feeds. Even if only one of
+// them is new, the others may be the one the user actually meant.
+export async function subscribeWebsite(provider, management, input, discover = discoverFeeds) {
+  const { library, status } = await provider.get({ fresh: true });
+  if (status.stale) throw new ManagementError("stale", "A fresh subscription list is unavailable.");
+  const { accountId, folderId, newFolderTitle } = input;
+  if (folderId && newFolderTitle) throw new ManagementError("invalid_destination", "Choose one destination folder.");
+  const preview = await previewWebsiteSubscription(library, input, discover);
+  const available = preview.candidates.filter(candidate => candidate.state === "reachable_feed");
+  const urls = new Set(available.map(candidate => candidate.finalUrl));
+  if (preview.state !== "checked" || urls.size !== 1 || preview.ignoredLinks || preview.omittedCandidates ||
+      available.length !== preview.candidates.length) {
+    throw new ManagementError("ambiguous_feed", "The site did not identify one verified feed. Use preview_website_subscription to review the choices, then add_feed with the intended feed URL.");
+  }
+  const aliases = [...new Set(available.flatMap(candidate => [candidate.url, candidate.finalUrl]))];
+  return management.perform({ operation: "add_feed", url: available[0].finalUrl, accountId, folderId, newFolderTitle, aliases });
+}
+
+// Build stable actions from the document, not the subset currently missing.
+// This makes retries resolve to the same journal entry after a partial import.
+export async function importOPML(provider, management, { accountId, opml, requestId }) {
+  if (!requestId) throw new ManagementError("invalid_request_id", "An OPML import needs a stable request ID for retries.");
+  const { library, status } = await provider.get({ fresh: true });
+  if (status.stale) throw new ManagementError("stale", "A fresh subscription list is unavailable.");
+  const { subscriptions, invalidEntries } = previewAccountOPML(library, { accountId, opml });
+  if (invalidEntries || !subscriptions.length) {
+    throw new ManagementError("invalid_opml", "The OPML must include feeds and no invalid URLs. Check preview_opml_import before importing.");
+  }
+  const actions = new Map();
+  const names = new Map();
+  for (const { url, folders, destination } of subscriptions) {
+    const [name] = folders;
+    if (folders.length > 1 || (name && !validTitle(name))) {
+      throw new ManagementError("invalid_destination", "Use a single level of folders with names up to 120 characters. No import was started.");
+    }
+    if (name) {
+      const key = name.normalize("NFC").toLowerCase();
+      if (["ambiguous_folder", "name_collision"].includes(destination.status) || (names.has(key) && names.get(key) !== name)) {
+        throw new ManagementError("ambiguous_folder", "A folder name is ambiguous or conflicts with an existing name. No import was started.");
+      }
+      names.set(key, name);
+    }
+    if (!isPublicFeedCandidate(url)) {
+      throw new ManagementError("invalid_url", "Import requires direct public HTTPS feed URLs. No import was started.");
+    }
+    if (actions.has(url) && actions.get(url).newFolderTitle !== name) {
+      throw new ManagementError("conflicting_destination", "The same feed appears in different folders. Choose one destination per URL before importing.");
+    }
+    actions.set(url, { operation: "add_feed", accountId, url, newFolderTitle: name, importOnly: true });
+  }
+  const result = await management.batch([...actions.values()], false, requestId);
+  return { ...result, repeatedEntries: subscriptions.length - actions.size };
 }

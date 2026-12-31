@@ -125,6 +125,15 @@ extension ReederAccessibility {
 
     private func prepareArticleWindow() async throws {
         try requireUnlocked()
+        if running.isHidden {
+            _ = running.activate()
+            for wait in [100, 250, 500] {
+                try await Task.sleep(for: .milliseconds(wait))
+                if !running.isHidden, running.isActive,
+                   articleWindowState(element.elements(kAXWindowsAttribute)) != .dialog { break }
+            }
+            try requireActive()
+        }
         if try articleWindowIfPresent() != nil { return }
         guard let appURL = running.bundleURL else {
             throw ControlError(code: "action_unavailable", message: "Reeder's application window could not be reopened.")
@@ -494,7 +503,8 @@ extension ReederAccessibility {
     }
 
     func windowReadiness() -> [String: Any] {
-        ["ok": true, "state": articleWindowState(element.elements(kAXWindowsAttribute)).rawValue]
+        let state = running.isHidden ? "reeder_hidden" : articleWindowState(element.elements(kAXWindowsAttribute)).rawValue
+        return ["ok": true, "state": state]
     }
 
     func execute(_ request: UIRequest) async throws -> [String: Any] {

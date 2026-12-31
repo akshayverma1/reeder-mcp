@@ -63,7 +63,7 @@ export class NativeReederController {
   async readiness() {
     try {
       const { state } = await this.control({ command: "write_readiness" }, { timeoutMs: 2500 });
-      return ["ready", "screen_locked", "permission_required", "reeder_closed", "window_closed",
+      return ["ready", "screen_locked", "permission_required", "reeder_closed", "reeder_hidden", "window_closed",
         "dialog_blocking", "multiple_windows", "window_unrecognized"].includes(state)
         ? state
         : "unknown";

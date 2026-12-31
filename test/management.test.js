@@ -475,8 +475,8 @@ test("locked write readiness is reported and a preflight rejection does not trig
   assert.equal(article.readState, "unread");
 });
 
-test("write readiness distinguishes a quit app from missing control permission", async () => {
-  for (const state of ["reeder_closed", "permission_required"]) {
+test("write readiness reports a quit or hidden app and missing control permission", async () => {
+  for (const state of ["reeder_closed", "reeder_hidden", "permission_required"]) {
     const controller = new NativeReederController("unused", async request => {
       assert.deepEqual(request, { command: "write_readiness" });
       return { state };

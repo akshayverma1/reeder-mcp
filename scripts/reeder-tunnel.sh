@@ -46,6 +46,9 @@ case "${1:-}" in
   serve)
     export REEDER_MCP_TOKEN
     REEDER_MCP_TOKEN="$("$credentials" local)"
+    if [[ -f "$HOME/Library/Application Support/ReederMCP/management-enabled" ]]; then
+      export REEDER_ENABLE_MANAGEMENT="${REEDER_ENABLE_MANAGEMENT:-1}"
+    fi
     exec "${REEDER_NODE:-node}" src/server.js
     ;;
   run|doctor)

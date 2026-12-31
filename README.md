@@ -2,7 +2,7 @@
 
 Ask ChatGPT about the feeds and articles already in **Reeder Classic** on your Mac. You can find unread stories, look through starred articles, search saved text, or count articles by their current read status.
 
-Reeder keeps syncing on its usual schedule. This project reads a local copy of its database and leaves your subscriptions, reading state, and app settings alone.
+Reeder keeps syncing on its usual schedule. The default setup reads a local copy of its database. Optional article-management tools ask Reeder itself to apply changes using its native controls.
 
 ## Before you start
 
@@ -72,6 +72,36 @@ The install starts the reader server and tunnel in the background and starts the
 
 Try: *“Using Reeder Classic, show me five recent unread articles with links.”* Or ask: *“Search my starred articles for product discovery.”*
 
+## Optional article management
+
+The management tools set read or unread status, star or unstar articles, and add or remove Read Later items. They are disabled until you opt in. Explicit edits can bring Reeder to the foreground. Reading and searching still work in the background.
+
+1. Run `./native/control/build.sh` and open **build → Reeder MCP Control.app**.
+2. In macOS **System Settings → Privacy & Security → System & App Protection Override**, add **Reeder MCP Control** and allow it to control **Reeder**. This is one Reeder-specific app-control grant for the editing helper. The reader's separate folder grant remains in use.
+3. Run `python3 scripts/launch-agents.py enable-management` and click **Refresh tools** in the ChatGPT plugin's settings. Run `python3 scripts/launch-agents.py disable-management` to return to the read-only tools.
+
+The control helper opens the requested article by its Reeder ID and verifies its URL using Reeder's Copy Link command. It restores the clipboard after comparing the URL locally. For read or unread changes to a shared URL, it first verifies a different, already-read article in the account so a stale selection cannot pass the URL check. Star and Read Later changes require a distinct URL within the relevant collection. If opening an article marks it read during one of those changes, the helper restores the original read status. The MCP checks the requested state, existing tag associations and related article states against a fresh snapshot. If an action returns **unverified**, check the result before retrying. Read Later removal targets the saved item. A confirmed save includes `savedArticleId` when there is one matching saved copy.
+
+## Organise the library
+
+Ask “Show me my saved articles and their tags” to use `get_read_later_articles`. It lists the actual saved copies with their Reeder IDs and tag IDs. Use `list_tags` for names and counts, or `get_articles_by_tag` to see the articles in one tag.
+
+Use `preview_library_edit` to check an assignment of tags, a tag creation, rename, merge or deletion, a folder creation, rename or empty-folder removal, or a subscription addition, removal or move. The preview checks the current snapshot, including tag membership, duplicate names and URLs, account boundaries, and whether a folder is empty. You can preview tags on a Feeds article or on a Read Later item. For Read Later tags, an original article ID can identify a single saved copy in the chosen account. Tag, folder and subscription edits currently support previews while their native Reeder controls are being verified.
+
+Ask “What would I lose if I unsubscribed from this feed?” to see its current folders, retained and unread article counts, and a sample of starred or saved items. The preview matches saved copies by article URL. Reeder's retention after an unsubscribe is unknown. Subscription lists and OPML exports use Reeder's active feed list.
+
+Ask “Find the RSS feed for this website and show where it would go” to use `preview_website_subscription`. Give it a public HTTPS website or a direct feed URL. It checks up to five advertised feeds against the chosen account and folder and shows subscriptions that already exist. If several new feeds are available, choose the one you want.
+
+Ask “Preview moving these feeds to a new folder and removing the duplicate” to use `preview_subscription_cleanup`. It simulates up to 40 ordered edits in one account, skips rejected steps, and shows the resulting folder layout. A move can reference a folder created earlier in the preview. For a duplicate removal, specify the subscription to keep so the preview can check both URLs and protect the keeper from later steps.
+
+Use `preview_opml_import` to check feeds and folder destinations before importing an OPML file. The preview identifies existing folder IDs and flags repeated URLs, similar folder names, and nested folder paths that still need verification in Reeder.
+
+A new subscription preview can include a single-feed OPML document. The document includes the selected folder when its name uniquely identifies it in the account. Import it through the `Import from OPML` button in Reeder’s Subscribe panel.
+
+Preview a list of edits with `batch_article_edits`. Set `dryRun` to false to apply it, then use `get_article_batch` to check each outcome. Supply a `requestId` and reuse it with the same edits if the apply request times out. This retrieves the original batch. The server runs edits in order, verifies each against a fresh snapshot, and stops the batch if an outcome is unverified. Results survive server restarts. An interrupted edit is marked `unverified`, and subsequent edits are marked `not_started`. Verified read and star edits can return an undo input with an expected state so a later change is protected. Removal of a saved copy can require Reeder's native confirmation.
+
+Use `request_feed_refresh` for an explicit Reeder sync request. The response confirms that Reeder accepted the native command. Use `refresh_snapshot` to capture local data without opening or syncing Reeder.
+
 ## Troubleshooting and maintenance
 
 | What you see | What to do |
@@ -94,11 +124,28 @@ When updating the project, stop the services first. After updating, rerun `./scr
 
 ## What it can read
 
-The server provides eight read-only tools for account totals, subscriptions and folders, unread and starred articles, article lookup, search, and reading statistics. Lists return excerpts. Full locally stored text is returned as plain text only when requested. Publication-date filters apply to the dates on the articles. Reeder's current read status for retained items doesn't say when you read them.
+Read-only tools cover account totals, subscriptions and folders, unread and starred articles, article lookup, search, reading statistics, and service status. Lists return excerpts. Full locally stored text is returned as plain text only when requested. Publication-date filters apply to the dates on the articles. Reeder's current read status for retained items doesn't say when you read them.
 
-The server runs on your Mac. When you ask ChatGPT to use the plugin, the results of the requested tool calls travel through the Secure MCP Tunnel to ChatGPT. The tunnel doesn't expose your Mac's server as a public inbound URL. Article content is treated as untrusted data. The project doesn't fetch articles from their original websites.
+Use `get_status` to check tunnel readiness, Reeder's process, the local snapshot, and which write tools the server advertises. When writes are enabled, it also checks for a locked Mac, a closed window, multiple windows, or a blocking dialog without activating Reeder. The capture time records the last verified local snapshot. Feed refresh and iCloud sync are reported as unknown because the snapshot doesn't verify when either last succeeded. If the tunnel cannot deliver the status call, check its local health command on the Mac that runs it.
+
+Use `list_tags` and `get_articles_by_tag` to look through Reeder tags. `get_feed_health` reports locally retained dates and duplicate URLs within an account. `check_feed_url` checks a public HTTPS feed endpoint on request. Export an account with `export_opml` or check a proposed import with `preview_opml_import`.
+
+Article lists include `firstObservedAt` and support discovery date filters from the time MCP tracking starts. `get_article_history` lists observed state changes, and `search_article_archive` finds titles and excerpts even after Reeder stops retaining an article. Event times are observations, and changes are attributed to the MCP only after a verified action. Follow article cursors within five minutes. The server keeps up to three paged snapshots so changes between pages do not reshuffle the results.
+
+The server runs on your Mac. When you ask ChatGPT to use the plugin, the results of the requested tool calls travel through the Secure MCP Tunnel to ChatGPT. The tunnel doesn't expose your Mac's server as a public inbound URL. Article content is treated as untrusted data. The explicit full-text, feed-check and website subscription preview tools can contact public HTTPS sites. Full-text retrieval uses Reeder's full text when present, reports recognized access restrictions, and caches public text locally for up to seven days. History and cached text are stored in the MCP's private application support folder.
 
 ## For developers
+
+### Deploy to an existing Mac over SSH
+
+From your development checkout, preview the changes first, then apply them. Use the SSH destination for the Mac that already runs the Reeder MCP login services.
+
+```sh
+python3 scripts/deploy-to-mac.py user@server-mac
+python3 scripts/deploy-to-mac.py user@server-mac --apply
+```
+
+The script finds the active deployment from its login service, copies project source and tests, runs the tests on that Mac, and restarts the MCP server. It checks that the server returns a fresh local snapshot after restart and attempts to restore the previous deployment if the check fails. Keep host-specific configuration on the server. The script leaves native binaries, Keychain credentials, folder grants, and the tunnel service in place. When native code changes, rebuild the affected helper on the server with its existing build command and verify its permissions and a live snapshot afterward.
 
 Run `npm test` for synthetic fixtures and a loopback Streamable HTTP client test. Alternatively, run `./scripts/reeder-tunnel.sh serve` without installing the startup services. The local endpoint is `http://127.0.0.1:38471/mcp`. A local client needs the bearer from `./build/reeder-credentials local`. Avoid pasting that bearer anywhere outside your local client.
 

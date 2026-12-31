@@ -14,9 +14,9 @@ if ! xcodebuild -version >/dev/null 2>&1; then
   printf 'Install Xcode from the Mac App Store, then open it once to finish setup.\n' >&2
   exit 1
 fi
-if ! command -v node >/dev/null || ! node -e 'process.exit(+process.versions.node.split(".")[0] < 22 ? 1 : 0)' ||
+if ! command -v node >/dev/null || ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major < 22 || (major === 22 && minor < 13) ? 1 : 0)' ||
    ! command -v npm >/dev/null; then
-  printf 'Install Node.js 22 or newer and npm. With Homebrew, run: brew install node\n' >&2
+  printf 'Install Node.js 22.13 or newer and npm. With Homebrew, run: brew install node\n' >&2
   exit 1
 fi
 if ! command -v python3 >/dev/null; then

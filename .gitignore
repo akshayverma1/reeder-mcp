@@ -9,3 +9,5 @@ __pycache__/
 *.realm
 *.realm.*
 *.bookmark
+*.sqlite
+*.sqlite-*

@@ -24,6 +24,7 @@ LAUNCHCTL = "/bin/launchctl"
 LAUNCHER = ROOT / "scripts/reeder-tunnel.sh"
 OPENER = ROOT / "build/launch-reeder-hidden"
 CREDENTIALS = ROOT / "build/reeder-credentials"
+CONTROL = ROOT / "build/Reeder MCP Control.app/Contents/MacOS/ReederControl"
 
 
 def call(*args, check=True, quiet=False):
@@ -144,9 +145,23 @@ def uninstall():
         print(f"Removed: {label(name)}")
 
 
+def set_management(enabled):
+    if not installed("server"):
+        raise RuntimeError("Install the Reeder login services first.")
+    marker = DATA / "management-enabled"
+    if enabled:
+        if not CONTROL.is_file():
+            raise RuntimeError("Run native/control/build.sh and grant the helper control of Reeder first.")
+        DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write(marker, b"1\n")
+    else:
+        marker.unlink(missing_ok=True)
+    call("kickstart", "-k", f"{DOMAIN}/{label('server')}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("install", "status", "restart", "uninstall"))
+    parser.add_argument("command", choices=("install", "status", "restart", "uninstall", "enable-management", "disable-management"))
     args = parser.parse_args()
     if args.command == "install":
         install()
@@ -156,6 +171,8 @@ def main():
     elif args.command == "restart":
         for name in ("server", "tunnel"):
             call("kickstart", "-k", f"{DOMAIN}/{label(name)}")
+    elif args.command in ("enable-management", "disable-management"):
+        set_management(args.command == "enable-management")
     else:
         uninstall()
 

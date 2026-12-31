@@ -46,16 +46,28 @@ id dateValue(double value)
     return value == 0 ? NSNull.null : @(value);
 }
 
-NSMutableDictionary<NSString *, NSString *> *streamTitles(const realm::Group& group)
+struct StreamMetadata {
+    NSDictionary<NSString *, NSString *> *titles;
+    NSSet<NSString *> *listedFeeds;
+};
+
+StreamMetadata readStreams(const realm::Group& group)
 {
-    auto streams = table(group, "class_Stream");
-    auto idColumn = column(streams, "id", realm::type_String);
-    auto titleColumn = column(streams, "title", realm::type_String);
+    const auto streams = table(group, "class_Stream");
+    const size_t idColumn = column(streams, "id", realm::type_String);
+    const size_t titleColumn = column(streams, "title", realm::type_String);
+    const size_t typeColumn = column(streams, "representedObjectType", realm::type_String);
+    const size_t listedColumn = column(streams, "listed", realm::type_Bool);
     auto titles = [NSMutableDictionary<NSString *, NSString *> dictionary];
+    auto listedFeeds = [NSMutableSet<NSString *> set];
     for (size_t row = 0; row < streams->size(); ++row) {
-        titles[text(streams->get_string(idColumn, row))] = text(streams->get_string(titleColumn, row));
+        NSString *key = text(streams->get_string(idColumn, row));
+        titles[key] = text(streams->get_string(titleColumn, row));
+        if (streams->get_bool(listedColumn, row) && [text(streams->get_string(typeColumn, row)) isEqualToString:@"Feed"]) {
+            [listedFeeds addObject:key];
+        }
     }
-    return titles;
+    return {titles, listedFeeds};
 }
 
 NSDictionary *readLibrary(const realm::Group& group)
@@ -70,7 +82,7 @@ NSDictionary *readLibrary(const realm::Group& group)
     auto folders = table(group, "class_Folder");
     auto tags = table(group, "class_Tag");
     auto items = table(group, "class_Item");
-    auto titles = streamTitles(group);
+    const auto streams = readStreams(group);
 
     const size_t userID = column(users, "id", realm::type_String);
     const size_t userTitle = column(users, "title", realm::type_String);
@@ -93,9 +105,11 @@ NSDictionary *readLibrary(const realm::Group& group)
     auto subscriptions = [NSMutableArray array];
     for (size_t row = 0; row < feeds->size(); ++row) {
         NSString *key = text(feeds->get_string(feedID, row));
+        // Reeder keeps feed records after unsubscribing so retained articles can still refer to them.
         [subscriptions addObject:@{
             @"id": key, @"accountId": linkID(feeds, feedUser, row, users, userID),
-            @"title": titles[key] ?: @"", @"url": text(feeds->get_string(feedURL, row))
+            @"title": streams.titles[key] ?: @"", @"url": text(feeds->get_string(feedURL, row)),
+            @"active": @([streams.listedFeeds containsObject:key])
         }];
     }
 
@@ -114,7 +128,7 @@ NSDictionary *readLibrary(const realm::Group& group)
         }
         [collections addObject:@{
             @"id": key, @"accountId": linkID(folders, folderUser, row, users, userID),
-            @"title": titles[key] ?: @"", @"feedIds": ids
+            @"title": streams.titles[key] ?: @"", @"feedIds": ids
         }];
     }
 
@@ -134,7 +148,7 @@ NSDictionary *readLibrary(const realm::Group& group)
         }
         [categories addObject:@{
             @"id": key, @"accountId": linkID(tags, tagUser, row, users, userID),
-            @"title": titles[key] ?: @"", @"articleIds": ids
+            @"title": streams.titles[key] ?: @"", @"articleIds": ids
         }];
     }
 
@@ -143,6 +157,7 @@ NSDictionary *readLibrary(const realm::Group& group)
     const size_t deleted = column(items, "deleted", realm::type_Bool);
     const size_t unread = column(items, "unread", realm::type_Int);
     const size_t starred = column(items, "starred", realm::type_Int);
+    const size_t readLater = column(items, "readLater", realm::type_Int);
     const size_t published = column(items, "publishedDate", realm::type_Double);
     const size_t starredDate = column(items, "starredDate", realm::type_Double);
     const size_t title = column(items, "title", realm::type_String);
@@ -157,7 +172,9 @@ NSDictionary *readLibrary(const realm::Group& group)
     for (size_t row = 0; row < items->size(); ++row) {
         if (items->get_bool(deleted, row)) continue;
         const auto flag = items->get_int(unread, row);
-        NSString *state = flag == 1 ? @"unread" : (flag == 0 ? @"read" : @"unknown");
+        // Reeder can store 3 or 32 after opening an unread article. Both
+        // values were observed while Reeder's native control offered "Mark as Unread".
+        NSString *state = flag == 1 ? @"unread" : (flag == 0 || flag == 3 || flag == 32 ? @"read" : @"unknown");
         [articles addObject:@{
             @"id": text(items->get_string(itemID, row)),
             @"accountId": linkID(items, itemUser, row, users, userID),
@@ -170,6 +187,7 @@ NSDictionary *readLibrary(const realm::Group& group)
             @"starredAt": dateValue(items->get_double(starredDate, row)),
             @"readState": state,
             @"starred": @(items->get_int(starred, row) == 1),
+            @"readLater": @(items->get_int(readLater, row) == 1),
             @"fullHtml": text(items->get_string(fullHTML, row)),
             @"fullText": text(items->get_string(fullText, row)),
             @"html": text(items->get_string(html, row)),

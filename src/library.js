@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { compile } from "html-to-text";
 import { z } from "zod";
+import { renderOPML } from "./opml.js";
 
 const run = promisify(execFile);
 const toText = compile({
@@ -18,17 +19,19 @@ const toText = compile({
 
 const id = z.string().min(1);
 const link = id.nullable();
+export const isReadLaterAccount = id => id?.startsWith("ReadLater/") === true;
 const entity = z.object({ id, title: z.string() });
 const librarySchema = z.object({
   accounts: z.array(entity.extend({ service: z.string().nullable() })),
-  feeds: z.array(entity.extend({ accountId: link, url: z.string() })),
+  feeds: z.array(entity.extend({ accountId: link, url: z.string(), active: z.boolean().default(true) })),
   folders: z.array(entity.extend({ accountId: link, feedIds: z.array(id) })),
   tags: z.array(entity.extend({ accountId: link, articleIds: z.array(id) })),
   articles: z.array(z.object({
     id, accountId: link, feedId: link, pageTitle: z.string(), author: z.string(),
     summary: z.string(), url: z.string(), publishedAt: z.number().nullable(),
     starredAt: z.number().nullable(), readState: z.enum(["read", "unread", "unknown"]),
-    starred: z.boolean(), fullHtml: z.string(), fullText: z.string(), html: z.string(), body: z.string()
+    starred: z.boolean(), readLater: z.boolean().nullable().default(null),
+    fullHtml: z.string(), fullText: z.string(), html: z.string(), body: z.string()
   }))
 });
 
@@ -58,13 +61,37 @@ export class SnapshotProvider {
   #maxAgeMs;
   #snapshot;
   #pending;
+  #generation = 0;
   #lastAttempt = -Infinity;
   #failure;
+  #historyAvailable;
+  #paged = new Map();
 
-  constructor(capture, { maxAgeMs = 15_000 } = {}) {
+  constructor(capture, { maxAgeMs = 15_000, ledger } = {}) {
     this.#capture = capture;
     this.#maxAgeMs = maxAgeMs;
+    this.ledger = ledger;
   }
+
+  pin(snapshot) {
+    for (const [id, entry] of this.#paged) {
+      if (entry.expires < Date.now()) this.#paged.delete(id);
+    }
+    this.#paged.delete(snapshot.id);
+    this.#paged.set(snapshot.id, { snapshot, expires: Date.now() + 5 * 60_000 });
+    if (this.#paged.size > 3) this.#paged.delete(this.#paged.keys().next().value);
+  }
+
+  page(id) {
+    const entry = this.#paged.get(id);
+    if (!entry || entry.expires < Date.now()) {
+      this.#paged.delete(id);
+      throw new Error("This article page has expired. Start the query again without a cursor.");
+    }
+    return entry.snapshot;
+  }
+
+  get historyAvailable() { return this.#historyAvailable === true; }
 
   async #refresh() {
     let lastError;
@@ -73,7 +100,17 @@ export class SnapshotProvider {
       try {
         const candidate = await this.#capture();
         const library = new Library(candidate);
-        this.#snapshot = { library, capturedAt: new Date().toISOString() };
+        const capturedAt = new Date().toISOString();
+        if (this.ledger) {
+          try {
+            library.firstObserved = this.ledger.observe(library.observedArticles(), capturedAt, id => library.article(id));
+            this.#historyAvailable = true;
+          } catch {
+            if (this.#historyAvailable !== false) console.error("Reeder article history could not be updated.");
+            this.#historyAvailable = false;
+          }
+        }
+        this.#snapshot = { id: randomUUID(), library, capturedAt };
         this.#failure = undefined;
         return;
       } catch (error) {
@@ -83,10 +120,13 @@ export class SnapshotProvider {
     this.#failure = lastError;
   }
 
-  async get() {
-    if (this.#pending) {
-      await this.#pending;
-    } else if (Date.now() - this.#lastAttempt >= this.#maxAgeMs) {
+  async get({ fresh = false } = {}) {
+    const requestedGeneration = this.#generation + (fresh ? 1 : 0);
+    const joined = Boolean(this.#pending);
+    while (this.#pending) await this.#pending;
+    if (this.#generation < requestedGeneration ||
+        (!joined && !fresh && Date.now() - this.#lastAttempt >= this.#maxAgeMs)) {
+      this.#generation++;
       this.#pending = this.#refresh().finally(() => {
         this.#lastAttempt = Date.now();
         this.#pending = undefined;
@@ -171,14 +211,29 @@ function cursorKey(cursor, filterHash) {
   }
 }
 
+export function cursorSnapshot(cursor) {
+  if (!cursor) return null;
+  try {
+    const { snapshotId } = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+    if (typeof snapshotId === "string") return snapshotId;
+  } catch {
+    // Reject invalid and old server cursors rather than mixing captures.
+  }
+  throw new Error("Invalid or expired article cursor. Start the query again without a cursor.");
+}
+
 export class Library {
   #accounts;
   #feeds;
+  #activeFeeds;
   #folders;
   #tags;
   #articles;
   #articlesByID;
+  #laterByURL = new Map();
+  #tagIDsByArticle = new Map();
   #articleText = new Map();
+  firstObserved = new Map();
 
   constructor(input) {
     const parsed = librarySchema.safeParse(input);
@@ -189,10 +244,30 @@ export class Library {
     const { accounts, feeds, folders, tags, articles } = parsed.data;
     this.#accounts = toIndex(accounts, "account");
     this.#feeds = toIndex(feeds, "feed");
-    this.#folders = toIndex(folders, "folder");
+    this.#activeFeeds = new Map(feeds.filter(feed => feed.active && !isReadLaterAccount(feed.accountId) &&
+      (feed.accountId === null || this.#accounts.has(feed.accountId))).map(feed => [feed.id, feed]));
+    this.#folders = toIndex(folders.map(folder => ({ ...folder,
+      feedIds: folder.feedIds.filter(feedId => this.#activeFeeds.has(feedId))
+    })), "folder");
     this.#tags = toIndex(tags, "tag");
     this.#articlesByID = toIndex(articles, "article");
-    for (const article of articles) { iso(article.publishedAt); iso(article.starredAt); }
+    for (const tag of tags) {
+      for (const articleId of new Set(tag.articleIds)) {
+        const ids = this.#tagIDsByArticle.get(articleId) ?? [];
+        ids.push(tag.id);
+        this.#tagIDsByArticle.set(articleId, ids);
+      }
+    }
+    for (const article of articles) {
+      iso(article.publishedAt);
+      iso(article.starredAt);
+      const url = safeURL(article.url);
+      if (url && isReadLaterAccount(article.accountId)) {
+        const entries = this.#laterByURL.get(url) ?? [];
+        entries.push(article.id);
+        this.#laterByURL.set(url, entries);
+      }
+    }
     this.#articles = articles.sort(compareArticles);
   }
 
@@ -209,11 +284,16 @@ export class Library {
   }
 
   #metadata(article) {
+    const savedIDs = this.#laterByURL.get(safeURL(article.url)) ?? [];
     return {
       id: article.id, accountId: article.accountId, feedId: article.feedId,
       title: plain(article.pageTitle), author: plain(article.author) || null,
       url: safeURL(article.url), publishedAt: iso(article.publishedAt),
+      firstObservedAt: this.firstObserved.get(article.id) ?? null,
       readState: article.readState, starred: article.starred, starredAt: iso(article.starredAt),
+      readLater: isReadLaterAccount(article.accountId) || savedIDs.length > 0 || article.readLater === true,
+      savedArticleId: isReadLaterAccount(article.accountId) ? article.id : savedIDs.length === 1 ? savedIDs[0] : null,
+      tagIds: [...(this.#tagIDsByArticle.get(article.id) ?? [])],
       excerpt: excerpt(article.summary || article.html || article.body || article.fullHtml || article.fullText)
     };
   }
@@ -224,10 +304,10 @@ export class Library {
 
   accountSummary() {
     return {
-      totals: { accounts: this.#accounts.size, feeds: this.#feeds.size, ...counts(this.#articles) },
+      totals: { accounts: this.#accounts.size, feeds: this.#activeFeeds.size, ...counts(this.#articles) },
       accounts: Array.from(this.#accounts.values(), account => ({
         id: account.id, title: plain(account.title), service: plain(account.service) || null,
-        feeds: Array.from(this.#feeds.values()).filter(feed => feed.accountId === account.id).length,
+        feeds: Array.from(this.#activeFeeds.values()).filter(feed => feed.accountId === account.id).length,
         ...counts(this.#articles.filter(article => article.accountId === account.id))
       }))
     };
@@ -243,7 +323,7 @@ export class Library {
       }
     }
     return {
-      feeds: Array.from(this.#feeds.values()).filter(inScope).map(feed => ({
+      feeds: Array.from(this.#activeFeeds.values()).filter(inScope).map(feed => ({
         id: feed.id, accountId: feed.accountId, title: plain(feed.title),
         url: safeURL(feed.url), unread: unreadByFeed.get(feed.id) ?? 0
       })),
@@ -251,10 +331,92 @@ export class Library {
         ...folder, title: plain(folder.title), unread: [...new Set(folder.feedIds)]
           .reduce((sum, feedId) => sum + (unreadByFeed.get(feedId) ?? 0), 0)
       })),
-      tags: Array.from(this.#tags.values()).filter(inScope).map(tag => ({
+      tags: this.listTags(accountId).tags
+    };
+  }
+
+  feedRemovalImpact(feedId) {
+    const feed = this.#activeFeeds.get(feedId);
+    if (!feed) return null;
+    const articles = this.#articles.filter(article => article.feedId === feedId && !isReadLaterAccount(article.accountId));
+    const retained = counts(articles);
+    let withSavedCopy = 0;
+    let flaggedWithoutSavedCopy = 0;
+    let protectedCount = 0;
+    const highlights = [];
+    for (const article of articles) {
+      const saved = this.#laterByURL.get(safeURL(article.url)) ?? [];
+      if (saved.length) withSavedCopy++;
+      else if (article.readLater === true) flaggedWithoutSavedCopy++;
+      if (!article.starred && !saved.length && article.readLater !== true) continue;
+      protectedCount++;
+      if (highlights.length < 10) highlights.push({ id: article.id, title: plain(article.pageTitle),
+        readState: article.readState, starred: article.starred, savedCopyCount: saved.length,
+        savedArticleId: saved.length === 1 ? saved[0] : null, readLaterFlag: article.readLater === true });
+    }
+    return {
+      feed: { id: feed.id, accountId: feed.accountId, title: plain(feed.title), url: safeURL(feed.url) },
+      folders: [...this.#folders.values()].filter(folder => folder.feedIds.includes(feed.id))
+        .map(folder => ({ id: folder.id, title: plain(folder.title) })),
+      retained: { ...retained, withSavedCopy, flaggedWithoutSavedCopy },
+      highlights, omittedHighlights: protectedCount - highlights.length,
+      savedCopyMatch: "article_url", retentionAfterUnsubscribe: "unknown"
+    };
+  }
+
+  listTags(accountId) {
+    this.#checkAccount(accountId);
+    return { tags: Array.from(this.#tags.values()).filter(tag => !accountId || tag.accountId === accountId).map(tag => {
+      const members = [...new Set(tag.articleIds)].flatMap(id => this.#articlesByID.get(id) ?? []);
+      return {
         id: tag.id, accountId: tag.accountId, title: plain(tag.title),
-        articles: new Set(tag.articleIds.filter(key => this.#articlesByID.has(key))).size
-      }))
+        articles: members.length, unread: members.filter(article => article.readState === "unread").length
+      };
+    }) };
+  }
+
+  exportOPML(accountId) {
+    const { feeds, folders } = this.listFeeds(accountId);
+    const placed = new Set();
+    const groups = folders.flatMap(folder => {
+      const members = feeds.filter(feed => feed.url && folder.feedIds.includes(feed.id));
+      for (const feed of members) placed.add(feed.id);
+      return members.length ? [{ title: folder.title, feeds: members }] : [];
+    });
+    const root = feeds.filter(feed => feed.url && !placed.has(feed.id));
+    return { opml: renderOPML({ groups, feeds: root }),
+      exportedFeeds: feeds.filter(feed => feed.url).length };
+  }
+
+  feedHealth(accountId) {
+    const { feeds } = this.listFeeds(accountId);
+    const groups = new Map();
+    for (const feed of feeds) {
+      if (!feed.url) continue;
+      const key = JSON.stringify([feed.accountId, feed.url]);
+      const group = groups.get(key) ?? [];
+      group.push(feed.id);
+      groups.set(key, group);
+    }
+    const summaries = new Map();
+    for (const article of this.#articles) {
+      const summary = summaries.get(article.feedId) ?? {
+        retainedArticles: 0, newestRetainedPublicationAt: null, lastArticleObservedAt: null
+      };
+      summary.retainedArticles++;
+      summary.newestRetainedPublicationAt ??= iso(article.publishedAt);
+      const observed = this.firstObserved.get(article.id);
+      if (observed && (!summary.lastArticleObservedAt || observed > summary.lastArticleObservedAt)) {
+        summary.lastArticleObservedAt = observed;
+      }
+      summaries.set(article.feedId, summary);
+    }
+    return {
+      feeds: feeds.map(feed => ({
+        ...feed, retainedArticles: 0, newestRetainedPublicationAt: null, lastArticleObservedAt: null,
+        ...summaries.get(feed.id), upstreamRefresh: "unknown"
+      })),
+      duplicateGroups: [...groups.values()].filter(group => group.length > 1)
     };
   }
 
@@ -264,35 +426,56 @@ export class Library {
     const folder = filters.folderId ? this.#folders.get(filters.folderId) : null;
     if (filters.folderId && !folder) throw new Error("Folder not found in the current snapshot");
     const feedIDs = folder ? new Set(folder.feedIds) : null;
+    const tag = filters.tagId ? this.#tags.get(filters.tagId) : null;
+    if (filters.tagId && !tag) throw new Error("Tag not found in the current snapshot");
+    const tagged = tag ? new Set(tag.articleIds) : null;
     const after = filters.publishedFrom ? Date.parse(filters.publishedFrom) / 1000 : -Infinity;
     const before = filters.publishedBefore ? Date.parse(filters.publishedBefore) / 1000 : Infinity;
     if (Number.isNaN(after) || Number.isNaN(before) || after >= before) {
       throw new Error("Publication bounds must be valid and publishedFrom must precede publishedBefore");
+    }
+    const observedFrom = filters.observedFrom ? Date.parse(filters.observedFrom) : -Infinity;
+    const observedBefore = filters.observedBefore ? Date.parse(filters.observedBefore) : Infinity;
+    if (Number.isNaN(observedFrom) || Number.isNaN(observedBefore) || observedFrom >= observedBefore) {
+      throw new Error("Discovery bounds must be valid and observedFrom must precede observedBefore");
     }
     const query = filters.query?.toLowerCase();
     return this.#articles.filter(article => {
       if (filters.accountId && article.accountId !== filters.accountId) return false;
       if (filters.feedId && article.feedId !== filters.feedId) return false;
       if (feedIDs && !feedIDs.has(article.feedId)) return false;
+      if (tagged && !tagged.has(article.id)) return false;
+      if (filters.savedOnly && !isReadLaterAccount(article.accountId)) return false;
       if (filters.starred && !article.starred) return false;
       if (filters.readState && filters.readState !== article.readState) return false;
       if (article.publishedAt === null ? after !== -Infinity || before !== Infinity
         : article.publishedAt < after || article.publishedAt >= before) return false;
+      if (filters.observedFrom || filters.observedBefore) {
+        const observed = Date.parse(this.firstObserved.get(article.id));
+        if (!Number.isFinite(observed) || observed < observedFrom || observed >= observedBefore) return false;
+      }
       return !query || plain(article.pageTitle).toLowerCase().includes(query) ||
         (this.#body(article).content ?? "").toLowerCase().includes(query);
     });
   }
 
-  articles({ limit = 25, cursor, ...filters } = {}) {
+  articles({ limit = 25, cursor, snapshotId, ...filters } = {}) {
     const filterHash = fingerprint(Object.entries(filters).sort(([a], [b]) => ascendingID(a, b)));
     const after = cursor ? cursorKey(cursor, filterHash) : null;
     const matching = this.#matching(filters).filter(article => !after || compareArticles(article, after) > 0);
     const page = matching.slice(0, limit);
     const last = page.at(-1);
     const nextCursor = matching.length > page.length
-      ? Buffer.from(JSON.stringify({ id: last.id, publishedAt: last.publishedAt, filterHash })).toString("base64url")
+      ? Buffer.from(JSON.stringify({ id: last.id, publishedAt: last.publishedAt, filterHash, snapshotId })).toString("base64url")
       : null;
     return { articles: page.map(article => this.#metadata(article)), nextCursor };
+  }
+
+  observedArticles() {
+    return this.#articles.map(article => ({
+      id: article.id, readState: article.readState, starred: article.starred,
+      readLater: isReadLaterAccount(article.accountId) || this.#laterByURL.has(safeURL(article.url)) || article.readLater === true
+    }));
   }
 
   article(id, includeContent) {
@@ -304,12 +487,44 @@ export class Library {
     };
   }
 
+  managementTargets() {
+    return {
+      account: id => this.#accounts.get(id) ?? null,
+      feed: id => this.#activeFeeds.get(id) ?? null,
+      folder: id => this.#folders.get(id) ?? null,
+      tag: id => this.#tags.get(id) ?? null,
+      tags: () => [...this.#tags.values()],
+      article: id => {
+        const item = this.#articlesByID.get(id);
+        if (!item) return null;
+        const { accountId, feedId, pageTitle, url, publishedAt, readState, starred, readLater } = item;
+        return { id, accountId, feedId, title: plain(pageTitle), url: safeURL(url), publishedAt, readState, starred,
+          readLater: isReadLaterAccount(accountId) || this.#laterByURL.has(safeURL(url)) || readLater === true,
+          tagIds: this.#tagIDsByArticle.get(id) ?? [] };
+      },
+      laterAtURL: url => this.#laterByURL.get(url) ?? [],
+      articlesAtURL: (url, later) => this.#articles.filter(article =>
+        safeURL(article.url) === url && isReadLaterAccount(article.accountId) === later)
+        .map(article => article.id),
+      readNavigationReference: (accountId, url) => {
+        const item = this.#articles.find(article => {
+          if (article.accountId !== accountId || article.readState !== "read") return false;
+          const candidate = safeURL(article.url);
+          return candidate !== null && candidate !== url;
+        });
+        return item ? { id: item.id, url: safeURL(item.url) } : null;
+      },
+      feeds: () => [...this.#activeFeeds.values()],
+      folders: () => [...this.#folders.values()]
+    };
+  }
+
   readingStats(filters) {
     return {
       ...counts(this.#matching(filters)),
       basis: "Current read state of retained articles. Date filters use publication time.",
       readEventTimesAvailable: false,
-      discoveryTimesAvailable: false
+      discoveryTimesAvailable: this.firstObserved.size > 0
     };
   }
 }

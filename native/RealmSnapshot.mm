@@ -172,9 +172,10 @@ NSDictionary *readLibrary(const realm::Group& group)
     for (size_t row = 0; row < items->size(); ++row) {
         if (items->get_bool(deleted, row)) continue;
         const auto flag = items->get_int(unread, row);
-        // Reeder can store 3 or 32 after opening an unread article. Both
-        // values were observed while Reeder's native control offered "Mark as Unread".
-        NSString *state = flag == 1 ? @"unread" : (flag == 0 || flag == 3 || flag == 32 ? @"read" : @"unknown");
+        // Reeder's native control offered "Mark as Unread" for flags 3, 7 and 32.
+        // Flag 7 was also observed after marking the selected article read again.
+        const bool isRead = flag == 0 || flag == 3 || flag == 7 || flag == 32;
+        NSString *state = flag == 1 ? @"unread" : (isRead ? @"read" : @"unknown");
         [articles addObject:@{
             @"id": text(items->get_string(itemID, row)),
             @"accountId": linkID(items, itemUser, row, users, userID),

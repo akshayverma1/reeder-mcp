@@ -93,12 +93,61 @@ struct ReederAccessibility {
         return AXIsProcessTrustedWithOptions(options as CFDictionary)
     }
 
+    private static var application: NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+    }
+
+    static var screenIsLocked: Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return session?["CGSSessionScreenIsLocked"] as? Bool == true
+    }
+
+    static func readiness() throws -> [String: Any] {
+        if screenIsLocked { return ["ok": true, "state": "screen_locked"] }
+        if !trusted() { return ["ok": true, "state": "permission_required"] }
+        if application == nil { return ["ok": true, "state": "reeder_closed"] }
+        return try ReederAccessibility().windowReadiness()
+    }
+
+    static func launchForEdit() async throws {
+        guard !screenIsLocked else {
+            throw ControlError(code: "locked", message: "Unlock the Mac running Reeder before requesting an edit or sync.")
+        }
+        guard trusted() else {
+            throw ControlError(code: "permission", message: "Allow Reeder MCP Control to control Reeder in System Settings.")
+        }
+        guard application == nil else { return }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            throw ControlError(code: "closed", message: "Install Reeder Classic on the Mac running the MCP.")
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        configuration.promptsUserIfNeeded = false
+        let launched: NSRunningApplication
+        do {
+            launched = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+        } catch {
+            throw ControlError(code: "closed", message: "macOS could not start Reeder Classic. Open it once and check for an error.")
+        }
+        guard launched.bundleIdentifier == bundleID, !launched.isTerminated else {
+            throw ControlError(code: "closed", message: "macOS did not return the running Reeder Classic application.")
+        }
+        let accessibility = Element(reference: AXUIElementCreateApplication(launched.processIdentifier))
+        _ = AXUIElementSetMessagingTimeout(accessibility.reference, 0.5)
+        for wait in [100, 250, 500, 1000, 1500] {
+            if accessibility.role == kAXApplicationRole { return }
+            try await Task.sleep(for: .milliseconds(wait))
+        }
+        if accessibility.role == kAXApplicationRole { return }
+        throw ControlError(code: "closed", message: "Reeder started but did not finish launching. Try again when it is ready.")
+    }
+
     init() throws {
         guard Self.trusted() else {
             throw ControlError(code: "permission", message: "Allow Reeder MCP Control to control Reeder in System Settings.")
         }
-        guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).first else {
-            throw ControlError(code: "closed", message: "Open Reeder Classic before using its management tools.")
+        guard let running = Self.application else {
+            throw ControlError(code: "closed", message: "Reeder Classic is not running.")
         }
         self.running = running
         let app = AXUIElementCreateApplication(running.processIdentifier)

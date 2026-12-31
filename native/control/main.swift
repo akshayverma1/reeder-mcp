@@ -28,7 +28,15 @@ do {
         } catch is DecodingError {
             throw ControlError(code: "unsupported_input", message: "Invalid Reeder control request. Its JSON is malformed or incomplete.")
         }
-        try await output(ReederAccessibility().execute(request))
+        switch request.command {
+        case "write_readiness":
+            try output(ReederAccessibility.readiness())
+        case "edit_article", "open_article", "sync":
+            try await ReederAccessibility.launchForEdit()
+            try await output(ReederAccessibility().execute(request))
+        default:
+            try await output(ReederAccessibility().execute(request))
+        }
     default:
         throw ControlError(code: "usage", message: "Usage: ReederControl [--permission | --inspect]")
     }

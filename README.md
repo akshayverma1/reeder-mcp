@@ -74,7 +74,7 @@ Try: *“Using Reeder Classic, show me five recent unread articles with links.�
 
 ## Optional article management
 
-The management tools set read or unread status, star or unstar articles, and add or remove Read Later items. They are disabled until you opt in. Explicit edits can bring Reeder to the foreground. Reading and searching still work in the background.
+The management tools set read or unread status, star or unstar articles, and add or remove Read Later items. They are disabled until you opt in. An explicit edit or sync request can start Reeder if it was quit and bring it to the foreground. Reading and searching still work in the background.
 
 1. Run `./native/control/build.sh` and open **build → Reeder MCP Control.app**.
 2. In macOS **System Settings → Privacy & Security → System & App Protection Override**, add **Reeder MCP Control** and allow it to control **Reeder**. This is one Reeder-specific app-control grant for the editing helper. The reader's separate folder grant remains in use.
@@ -126,7 +126,7 @@ When updating the project, stop the services first. After updating, rerun `./scr
 
 Read-only tools cover account totals, subscriptions and folders, unread and starred articles, article lookup, search, reading statistics, and service status. Lists return excerpts. Full locally stored text is returned as plain text only when requested. Publication-date filters apply to the dates on the articles. Reeder's current read status for retained items doesn't say when you read them.
 
-Use `get_status` to check tunnel readiness, Reeder's process, the local snapshot, and which write tools the server advertises. When writes are enabled, it also checks for a locked Mac, a closed window, multiple windows, or a blocking dialog without activating Reeder. The capture time records the last verified local snapshot. Feed refresh and iCloud sync are reported as unknown because the snapshot doesn't verify when either last succeeded. If the tunnel cannot deliver the status call, check its local health command on the Mac that runs it.
+Use `get_status` to check tunnel readiness, Reeder's process, the local snapshot, and which write tools the server advertises. When writes are enabled, it also reports if the Mac is locked, Reeder is quit, control permission is missing, or Reeder has a closed window, multiple windows, or a blocking dialog. This check does not activate Reeder. The capture time records the last verified local snapshot. Feed refresh and iCloud sync are reported as unknown because the snapshot doesn't verify when either last succeeded. If the tunnel cannot deliver the status call, check its local health command on the Mac that runs it.
 
 Use `list_tags` and `get_articles_by_tag` to look through Reeder tags. `get_feed_health` reports locally retained dates and duplicate URLs within an account. `check_feed_url` checks a public HTTPS feed endpoint on request. Export an account with `export_opml` or check a proposed import with `preview_opml_import`.
 

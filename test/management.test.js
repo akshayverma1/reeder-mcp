@@ -475,6 +475,16 @@ test("locked write readiness is reported and a preflight rejection does not trig
   assert.equal(article.readState, "unread");
 });
 
+test("write readiness distinguishes a quit app from missing control permission", async () => {
+  for (const state of ["reeder_closed", "permission_required"]) {
+    const controller = new NativeReederController("unused", async request => {
+      assert.deepEqual(request, { command: "write_readiness" });
+      return { state };
+    });
+    assert.equal(await controller.readiness(), state);
+  }
+});
+
 test("a duplicate URL read action uses the requested ID after a distinct read reference", async () => {
   const data = fixture();
   const requested = data.articles[0];

@@ -78,14 +78,9 @@ extension ReederAccessibility {
         return current
     }
 
-    private func screenIsLocked() -> Bool {
-        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
-        return session?["CGSSessionScreenIsLocked"] as? Bool == true
-    }
-
     private func requireUnlocked() throws {
-        guard !screenIsLocked() else {
-            throw ControlError(code: "locked", message: "Unlock the Mac running Reeder before requesting an article edit.")
+        guard !Self.screenIsLocked else {
+            throw ControlError(code: "locked", message: "Unlock the Mac running Reeder before requesting an edit or sync.")
         }
     }
 
@@ -498,12 +493,12 @@ extension ReederAccessibility {
         return ["ok": true, "entries": entries, "active": running.isActive, "hidden": running.isHidden]
     }
 
+    func windowReadiness() -> [String: Any] {
+        ["ok": true, "state": articleWindowState(element.elements(kAXWindowsAttribute)).rawValue]
+    }
+
     func execute(_ request: UIRequest) async throws -> [String: Any] {
         switch request.command {
-        case "write_readiness":
-            if screenIsLocked() { return ["ok": true, "state": "screen_locked"] }
-            let windows = element.elements(kAXWindowsAttribute)
-            return ["ok": true, "state": articleWindowState(windows).rawValue]
         case "inventory":
             return inventory(request.match, area: request.area)
         case "activate":

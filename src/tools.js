@@ -107,7 +107,8 @@ export function createServer(provider, management, probes) {
     ...page, tagId: id, readState
   }), (library, input) => library.articles(input));
   add("preview_library_edit", "Preview a Feeds or Read Later tag change, a subscription or a folder change against a fresh Reeder snapshot. A new subscription preview can include a one-feed OPML document. This tool only previews changes.",
-    z.strictObject({ edit: libraryEdit }), (library, input) => previewLibraryEdit(library, input.edit, management?.operations),
+    z.strictObject({ edit: libraryEdit }), (library, input) => previewLibraryEdit(
+      library, input.edit, management?.operations, command => management?.supports?.(command) ?? true),
     { fresh: true, requireCurrent: true });
   add("preview_subscription_cleanup", "Simulate ordered folder changes, feed moves, and unsubscribes against one account. Each rejected step is skipped. Shows the projected layout and unsubscribe impact. Define folderRef when creating a folder and refer to it in a later move. No changes are applied.",
     z.strictObject({ accountId: id, edits: z.array(cleanupEdit).min(1).max(40) }), previewSubscriptionCleanup,
@@ -200,7 +201,7 @@ export function createServer(provider, management, probes) {
       { articleId: id, starred: z.boolean(), expected: expectedBoolean }, false],
     ["set_article_read_later", "Save the article in Reeder's Read Later or remove its saved copy. A confirmed save returns its savedArticleId if there is one unique saved copy.",
       { articleId: id, readLater: z.boolean(), expected: expectedBoolean }, true],
-    ["add_feed", "Subscribe to an RSS or Atom URL in the specified Reeder account.",
+    ["add_feed", "Subscribe to a direct HTTPS RSS or Atom URL at the top level of Reeder's built-in Feeds account.",
       placement, false],
     ["remove_feed", "Unsubscribe from the specified Reeder feed.",
       { feedId: id }, true],

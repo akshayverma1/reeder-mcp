@@ -35,6 +35,16 @@ struct Element: Equatable {
     var role: String { string(kAXRoleAttribute) ?? "" }
     var title: String { string(kAXTitleAttribute) ?? "" }
 
+    var frame: CGRect? {
+        guard let position = value(kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
+              let size = value(kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero
+        var extent = CGSize.zero
+        guard AXValueGetValue(unsafeDowncast(position, to: AXValue.self), .cgPoint, &origin),
+              AXValueGetValue(unsafeDowncast(size, to: AXValue.self), .cgSize, &extent) else { return nil }
+        return CGRect(origin: origin, size: extent)
+    }
+
     var actions: [String] {
         var result: CFArray?
         guard AXUIElementCopyActionNames(reference, &result) == .success else { return [] }

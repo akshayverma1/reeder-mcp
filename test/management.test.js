@@ -485,6 +485,20 @@ test("write readiness reports a quit or hidden app and missing control permissio
   }
 });
 
+test("native subscribe requires a verified direct feed in the supported account and placement", async () => {
+  const requests = [];
+  const url = "https://example.test/feed.xml";
+  const controller = new NativeReederController("unused", async request => {
+    requests.push(request);
+  }, async value => value === url);
+  const change = { operation: "add_feed", account: { service: "Feeds", title: "Feeds" }, folder: null, url };
+  await assert.rejects(controller.execute({ ...change, folder: { title: "News" } }), /top level/u);
+  await assert.rejects(controller.execute({ ...change, url: "https://example.test/" }), /feed directly/u);
+  assert.deepEqual(requests, []);
+  await controller.execute(change);
+  assert.deepEqual(requests, [{ command: "subscribe_feed", value: url }]);
+});
+
 test("a duplicate URL read action uses the requested ID after a distinct read reference", async () => {
   const data = fixture();
   const requested = data.articles[0];

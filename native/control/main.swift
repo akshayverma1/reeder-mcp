@@ -31,7 +31,7 @@ do {
         switch request.command {
         case "write_readiness":
             try output(ReederAccessibility.readiness())
-        case "edit_article", "open_article", "sync":
+        case "edit_article", "open_article", "subscribe_feed", "sync":
             try await ReederAccessibility.launchForEdit()
             try await output(ReederAccessibility().execute(request))
         default:

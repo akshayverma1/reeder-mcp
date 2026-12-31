@@ -163,6 +163,122 @@ extension ReederAccessibility {
         return first
     }
 
+    private func menuItem(in group: String, matching label: (String) -> Bool) throws -> Element {
+        let groups = root("menu", index: nil)?.children.filter { $0.role == "AXMenuBarItem" && $0.title == group } ?? []
+        let matches = groups.flatMap(\.children).flatMap(\.children).filter {
+            $0.role == "AXMenuItem" && $0.boolean(kAXEnabledAttribute) == true && label($0.title)
+        }
+        guard groups.count == 1, matches.count == 1, let match = matches.first else {
+            throw ControlError(code: "action_unavailable", message: "Reeder did not expose one matching command in the \(group) menu.")
+        }
+        return match
+    }
+
+    private static let subscriptionSearch: [CGRect] = [
+        CGRect(x: 15, y: 161, width: 284, height: 42),
+        CGRect(x: 15, y: 219, width: 284, height: 42),
+        CGRect(x: 15, y: 260, width: 284, height: 42),
+        CGRect(x: 15, y: 301, width: 284, height: 42),
+        CGRect(x: 15, y: 342, width: 284, height: 42),
+        CGRect(x: 15, y: 400, width: 284, height: 42),
+        CGRect(x: 0, y: 0, width: 50, height: 36)
+    ]
+    private static let singleSubscriptionResult: [CGRect] = [
+        CGRect(x: 15, y: 84, width: 284, height: 50),
+        CGRect(x: 15, y: 174, width: 284, height: 42),
+        CGRect(x: 15, y: 215, width: 284, height: 42),
+        CGRect(x: 0, y: 0, width: 50, height: 36),
+        CGRect(x: 264, y: 0, width: 50, height: 36)
+    ]
+    private static let destructiveConfirmation: [CGRect] = [
+        CGRect(x: 0, y: 0, width: 232, height: 41),
+        CGRect(x: 0, y: 48, width: 232, height: 41)
+    ]
+
+    private var usesMappedDialogs: Bool {
+        guard let appURL = running.bundleURL, let bundle = Bundle(url: appURL) else { return false }
+        return bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String == "5060003"
+    }
+
+    private func matchingDialog(over window: Element, layout: [CGRect], anchor: Int) -> (Element, [Element])? {
+        let windows = element.elements(kAXWindowsAttribute)
+        guard windows.count == 2, windows[1] == window, windows[0].string(kAXSubroleAttribute) == kAXDialogSubrole,
+              let windowFrame = window.frame else { return nil }
+        let dialog = windows[0]
+        let buttons = dialog.children
+        guard buttons.count == layout.count, let origin = buttons[anchor].frame?.origin else { return nil }
+        for (button, expected) in zip(buttons, layout) {
+            guard button.role == "AXButton", button.actions == [kAXPressAction],
+                  let actual = button.frame, windowFrame.contains(actual),
+                  abs(actual.minX - origin.x - expected.minX) <= 1,
+                  abs(actual.minY - origin.y - expected.minY) <= 1,
+                  abs(actual.width - expected.width) <= 1, abs(actual.height - expected.height) <= 1 else { return nil }
+        }
+        return (dialog, buttons)
+    }
+
+    private func subscribeFeed(_ value: String?) async throws -> [String: Any] {
+        guard usesMappedDialogs else {
+            throw ControlError(code: "action_unavailable", message: "Automatic subscribing requires the verified Reeder Classic 5.6 build.")
+        }
+        guard let value, value.count <= 2048, let url = URL(string: value), url.scheme == "https",
+              url.fragment == nil, normalized(url) != nil else {
+            throw ControlError(code: "unsupported_input", message: "Use a direct HTTPS feed URL.")
+        }
+        try await prepareArticleWindow()
+        if !running.isActive {
+            _ = running.activate()
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        try requireActive()
+        try menuItem(in: "Accounts") {
+            $0.split(whereSeparator: \.isNewline).contains { $0.trimmingCharacters(in: .whitespaces) == "Feeds" }
+        }.perform(kAXPressAction)
+        try await Task.sleep(for: .milliseconds(350))
+        try requireActive()
+        guard let window = try articleWindowIfPresent() else {
+            throw ControlError(code: "action_unavailable", message: "Reeder did not open the built-in Feeds account.")
+        }
+        try menuItem(in: "Subscriptions") { $0 == "Add Subscription…" }.perform(kAXPressAction)
+
+        var search: Element?
+        for wait in [100, 250, 500, 750] {
+            try await Task.sleep(for: .milliseconds(wait))
+            if let (dialog, _) = matchingDialog(over: window, layout: Self.subscriptionSearch, anchor: 6) {
+                search = dialog
+                break
+            }
+        }
+        try requireActive()
+        guard let search, let input = root("focused", index: nil), input.role == "AXTextField",
+              input.string(kAXPlaceholderValueAttribute) == "Feed or Site URL",
+              input.element(kAXWindowAttribute) == search else {
+            throw ControlError(code: "action_unavailable", message: "Reeder did not open the mapped feed URL search field. No subscription was added.")
+        }
+        try input.set(kAXValueAttribute, to: value as CFString)
+        guard input.string(kAXValueAttribute) == value, root("focused", index: nil) == input else {
+            throw ControlError(code: "changed", message: "Reeder did not keep the exact feed URL selected.")
+        }
+        try input.perform(kAXConfirmAction)
+
+        for wait in [250, 500, 1000, 1500, 2000] {
+            try await Task.sleep(for: .milliseconds(wait))
+            try requireActive()
+            if let (dialog, buttons) = matchingDialog(over: window, layout: Self.singleSubscriptionResult, anchor: 3),
+               dialog == search, root("focused", index: nil) == dialog,
+               buttons.allSatisfy({ $0.boolean(kAXEnabledAttribute) == true }) {
+                // Reeder selects the sole result of the confirmed direct feed URL.
+                // Keep result selection, Add to Folder, and Subscribe distinct.
+                try buttons[2].perform(kAXPressAction)
+                return ["ok": true]
+            }
+        }
+        if let (dialog, buttons) = matchingDialog(over: window, layout: Self.subscriptionSearch, anchor: 6), dialog == search {
+            try buttons[6].perform(kAXPressAction)
+        }
+        throw ControlError(code: "action_unavailable", message: "Reeder did not return the mapped single-feed result. No subscription was added.")
+    }
+
     private func preserveClipboard(_ clipboard: NSPasteboard) throws -> (Int, [NSPasteboardItem]) {
         let previousCount = clipboard.changeCount
         var savedItems: [NSPasteboardItem] = []
@@ -403,13 +519,24 @@ extension ReederAccessibility {
         do {
             try applyArticleState(in: window, field: field, desired: desired, isLater: isLater)
             if removesSavedCopy {
-                for wait in [50, 100, 200] {
+                for wait in [50, 100, 200, 350] {
                     try await Task.sleep(for: .milliseconds(wait))
                     if articleWindowState(element.elements(kAXWindowsAttribute)) == .dialog {
-                        throw ControlError(
-                            code: "confirmation_required",
-                            message: "Reeder opened a confirmation dialog for this Read Later removal. Review it in Reeder before retrying."
-                        )
+                        try requireActive()
+                        guard request.command == "edit_article", usesMappedDialogs,
+                              let (dialog, buttons) = matchingDialog(
+                                over: window, layout: Self.destructiveConfirmation, anchor: 0),
+                              root("focused", index: nil) == dialog,
+                              buttons.allSatisfy({ $0.boolean(kAXEnabledAttribute) == true }) else {
+                            throw ControlError(
+                                code: "confirmation_required",
+                                message: "Reeder did not expose the mapped Read Later confirmation. Review it in Reeder before retrying."
+                            )
+                        }
+                        // The verified saved copy's Delete command opened this dialog.
+                        // On the mapped build, Delete Article is above Cancel.
+                        try buttons[0].perform(kAXPressAction)
+                        break
                     }
                 }
             }
@@ -514,6 +641,8 @@ extension ReederAccessibility {
         case "activate":
             if !running.isActive { _ = running.activate() }
             return ["ok": true]
+        case "subscribe_feed":
+            return try await subscribeFeed(request.value)
         case "open_article":
             try await openArticle(request.value)
             return ["ok": true]

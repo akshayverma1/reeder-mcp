@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { ManagementError } from "./management.js";
+import { isExactPublicFeed } from "./publisher.js";
 
 const run = promisify(execFile);
 
@@ -54,10 +55,11 @@ const fields = {
 };
 
 export class NativeReederController {
-  operations = Object.keys(fields);
+  operations = [...Object.keys(fields), "add_feed"];
 
-  constructor(app, control = nativeControl(app)) {
+  constructor(app, control = nativeControl(app), verifyFeed = isExactPublicFeed) {
     this.control = control;
+    this.verifyFeed = verifyFeed;
   }
 
   async readiness() {
@@ -76,7 +78,19 @@ export class NativeReederController {
     return this.control({ command: "sync" });
   }
 
+  supports(command) {
+    if (command.operation !== "add_feed") return this.operations.includes(command.operation);
+    return command.folder === null && command.account?.service === "Feeds" &&
+      command.account.title === "Feeds" && command.url.startsWith("https://");
+  }
+
   validate(command) {
+    if (command.operation === "add_feed") {
+      if (!this.supports(command)) {
+        throw new ManagementError("not_dispatched", "Automatic subscribing needs a direct HTTPS feed at the top level of Reeder’s built-in Feeds account.");
+      }
+      return;
+    }
     const field = fields[command.operation];
     const { article, wanted, isLater } = command;
     const navigationReference = field === "read" ? command.navigationReference : null;
@@ -95,6 +109,13 @@ export class NativeReederController {
 
   async execute(command) {
     this.validate(command);
+    if (command.operation === "add_feed") {
+      if (!await this.verifyFeed(command.url)) {
+        throw new ManagementError("not_dispatched", "Use a reachable public RSS or Atom URL that returns the feed directly. Check the website subscription preview for the final feed URL.");
+      }
+      await this.control({ command: "subscribe_feed", value: command.url });
+      return;
+    }
     const field = fields[command.operation];
     const { article, wanted, isLater } = command;
     const navigationReference = field === "read" ? command.navigationReference : null;

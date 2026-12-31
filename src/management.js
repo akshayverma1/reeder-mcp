@@ -326,11 +326,11 @@ function plan(input, targets) {
   throw new ManagementError("unsupported", "This management operation is unavailable.");
 }
 
-export function previewTargetEdit(targets, input, operations = []) {
+export function previewTargetEdit(targets, input, operations = [], supports) {
   const change = plan(input, targets);
   const alreadySet = change.reached(targets);
   const result = { operation: input.operation, status: alreadySet ? "already_set" : "planned",
-    writeAvailable: operations.includes(input.operation), ...change.result,
+    writeAvailable: operations.includes(input.operation) && (supports?.(change.command) ?? true), ...change.result,
     ...(alreadySet ? change.confirmedDetails?.(targets) : {}) };
   if (input.operation !== "add_feed" || alreadySet) return result;
 
@@ -345,8 +345,8 @@ export function previewTargetEdit(targets, input, operations = []) {
   return { ...result, opml: renderOPML({ groups: [{ title: folder.title, feeds: [feed] }] }) };
 }
 
-export function previewLibraryEdit(library, input, operations) {
-  const result = previewTargetEdit(library.managementTargets(), input, operations);
+export function previewLibraryEdit(library, input, operations, supports) {
+  const result = previewTargetEdit(library.managementTargets(), input, operations, supports);
   if (input.operation === "remove_feed") return { ...result, impact: library.feedRemovalImpact(input.feedId) };
   return result;
 }
@@ -363,6 +363,10 @@ export class ReederManagement {
   }
 
   get operations() { return this.controller.operations; }
+
+  supports(command) {
+    return this.controller.supports?.(command) ?? this.operations.includes(command.operation);
+  }
 
   async readiness() {
     return this.controller.readiness?.() ?? "unknown";

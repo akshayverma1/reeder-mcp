@@ -157,6 +157,11 @@ export async function checkFeed(url) {
   return result;
 }
 
+export async function isExactPublicFeed(url) {
+  const result = await inspectFeed(url, publicDocument);
+  return result.state === "reachable_feed" && result.finalUrl === url;
+}
+
 function discoverableURL(value, base) {
   try {
     const url = publicURL(new URL(value, base));

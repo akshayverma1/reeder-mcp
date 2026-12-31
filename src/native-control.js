@@ -60,7 +60,6 @@ const tagActions = ["set_article_tags", "create_tag", "rename_tag", "delete_tag"
 const sidebarActions = ["move_feed", "rename_feed", "remove_feed", "rename_folder", "remove_empty_folder", "delete_folder"];
 
 function supportsTagEdit(command) {
-  if (command.steps) return command.steps.length > 0 && command.steps.every(supportsTagEdit);
   const { article, tagEdit, isLater, account, uniqueURL } = command;
   if (!article?.url || !uniqueURL || article.readState === "unknown" || !tagEdit ||
       account?.service !== (isLater ? "Read Later" : "Feeds")) return false;
@@ -111,32 +110,19 @@ export class NativeReederController {
     return this.control({ command: "sync" });
   }
 
-  supports(command) {
-    if (command.sidebar) {
-      const { catalog, siblings, title, assign } = command.sidebar;
-      return this.#sidebarState === "available" && !command.blocked &&
-        command.account.service === "Feeds" && command.account.title === "Feeds" && validTitle(title) &&
-        catalog.length <= 250 && catalog.every(validTitle) && siblings.length <= 1000 &&
-        (assign === undefined || validTitle(assign));
-    }
-    if (sidebarActions.includes(command.operation)) return false;
-    if (tagActions.includes(command.operation)) return supportsTagEdit(command);
-    if (command.operation === "create_folder") return false;
-    if (command.operation !== "add_feed") return this.operations.includes(command.operation);
-    const choice = command.subscriptionFolder;
-    return command.account?.service === "Feeds" && command.account.title === "Feeds" &&
-      command.url.startsWith("https://") && !command.ambiguousFolder &&
-      (!command.folder || (choice?.name === command.folder.title && command.folder.accountId === command.account.id)) &&
-      (!choice || (validTitle(choice.name) && Number.isInteger(choice.count) && choice.count >= 0 && choice.count <= 250));
-  }
-
   validate(command) {
     if (command.sidebar) {
       if (command.blocked) throw new ManagementError("not_dispatched", command.blocked);
+      if (this.#sidebarState === "unknown") {
+        throw new ManagementError("not_dispatched", "The helper could not verify access to Reeder's sidebar menus. No edit was attempted.");
+      }
       if (this.#sidebarState !== "available") {
         throw new ManagementError("not_dispatched", "The Reeder helper cannot open sidebar menus with its current macOS access. No edit was attempted.");
       }
-      if (!this.supports(command)) {
+      const { catalog, siblings, title, assign } = command.sidebar;
+      if (command.account.service !== "Feeds" || command.account.title !== "Feeds" || !validTitle(title) ||
+          catalog.length > 250 || !catalog.every(validTitle) || siblings.length > 1000 ||
+          (assign !== undefined && !validTitle(assign))) {
         throw new ManagementError("not_dispatched", "This sidebar edit requires the built-in Feeds account and unambiguous names.");
       }
       return;
@@ -145,7 +131,7 @@ export class NativeReederController {
       if (!command.article && command.operation === "create_tag") {
         throw new ManagementError("not_dispatched", "Choose the first article for this tag. Reeder hides tags without articles.");
       }
-      if (!command.tagEdit || !supportsTagEdit(command)) {
+      if (!supportsTagEdit(command)) {
         throw new ManagementError("not_dispatched", "Tag editing needs a unique article URL, a known read state, and an unambiguous tag list in Feeds or Read Later.");
       }
       return;
@@ -154,7 +140,11 @@ export class NativeReederController {
       throw new ManagementError("not_dispatched", "Choose a first feed for the folder. Reeder hides folders without subscriptions.");
     }
     if (command.operation === "add_feed") {
-      if (!this.supports(command)) {
+      const choice = command.subscriptionFolder;
+      if (command.account?.service !== "Feeds" || command.account.title !== "Feeds" ||
+          !command.url.startsWith("https://") || command.ambiguousFolder ||
+          (command.folder && (choice?.name !== command.folder.title || command.folder.accountId !== command.account.id)) ||
+          (choice && (!validTitle(choice.name) || !Number.isInteger(choice.count) || choice.count < 0 || choice.count > 250))) {
         throw new ManagementError("not_dispatched", "Automatic subscribing needs a direct HTTPS feed in the built-in Feeds account and an unambiguous folder name or top level.");
       }
       return;

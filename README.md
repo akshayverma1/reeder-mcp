@@ -106,6 +106,8 @@ Moving or renaming a feed, unsubscribing, and renaming or deleting a folder all 
 
 **These edits are preview-only when Reeder status shows `event_access_required`.** On the Mac tested with the Reeder-only permission, macOS did not deliver the right-click that opens the menu. The editor and confirmation steps worked with the menu open. Automatic menu opening still needs end-to-end verification.
 
+Ask ChatGPT to preview a change to see what would happen. For an enabled action that cannot proceed, `preview_library_edit` returns `writeAvailable: false` and explains the specific problem in `writeUnavailableReason`. A missing permission and two subscriptions with the same website require different fixes. A preview never opens a menu or changes your library.
+
 An unsubscribe requires a confirmed feed ID and URL. The helper also checks the website shown by Reeder. It stops if multiple subscriptions can match. Folder deletion requires explicit confirmation that the feeds should stay subscribed. The helper accepts only Reeder's confirmation that the feeds will be kept.
 
 ### What to do when an edit stops

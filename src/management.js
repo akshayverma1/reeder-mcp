@@ -99,11 +99,13 @@ function plan(input, targets) {
   throw new ManagementError("unsupported", "This management operation is unavailable.");
 }
 
-export function previewTargetEdit(targets, input, operations = [], supports) {
+export function previewTargetEdit(targets, input, management) {
   const change = plan(input, targets);
   const alreadySet = change.reached(targets);
+  const enabled = management?.operations.includes(input.operation) ?? false;
+  const blocker = enabled && !alreadySet ? management.previewBlocker(change.command) : null;
   const result = { operation: input.operation, status: alreadySet ? "already_set" : "planned",
-    writeAvailable: operations.includes(input.operation) && (supports?.(change.command) ?? true), ...change.result,
+    writeAvailable: enabled && !blocker, ...(blocker ? { writeUnavailableReason: blocker } : {}), ...change.result,
     ...(alreadySet ? change.confirmedDetails?.(targets) : {}) };
   if (input.operation !== "add_feed" || alreadySet) return result;
 
@@ -121,8 +123,8 @@ export function previewTargetEdit(targets, input, operations = [], supports) {
   return { ...result, opml: renderOPML({ groups: [{ title: folder.title, feeds: [feed] }] }) };
 }
 
-export function previewLibraryEdit(library, input, operations, supports) {
-  const result = previewTargetEdit(library.managementTargets(), input, operations, supports);
+export function previewLibraryEdit(library, input, management) {
+  const result = previewTargetEdit(library.managementTargets(), input, management);
   if (input.operation === "remove_feed") return { ...result, impact: library.feedRemovalImpact(input.feedId) };
   return result;
 }
@@ -148,8 +150,19 @@ export class ReederManagement {
     return this.controller.capabilities?.();
   }
 
-  supports(command) {
-    return this.controller.supports?.(command) ?? this.operations.includes(command.operation);
+  #validate(command) {
+    if (command.steps?.length === 0) throw new ManagementError("empty_tag", "This Reeder tag has no addressable articles.");
+    for (const item of command.steps ?? [command]) this.controller.validate?.(item);
+  }
+
+  previewBlocker(command) {
+    try {
+      this.#validate(command);
+      return null;
+    } catch (error) {
+      if (error instanceof ManagementError && ["not_dispatched", "empty_tag"].includes(error.code)) return error.message;
+      throw error;
+    }
   }
 
   async readiness() {
@@ -238,7 +251,7 @@ export class ReederManagement {
       if (!previewTargets) return { ...identity, ...await this.#perform({ ...input, batch: true }) };
       const change = this.#prepare(input, previewTargets);
       const alreadySet = change.reached(previewTargets);
-      if (!alreadySet) this.controller.validate?.(change.command);
+      if (!alreadySet) this.#validate(change.command);
       return { ...identity, status: alreadySet ? "already_set" : "planned", ...change.result,
         ...(alreadySet ? change.confirmedDetails?.(previewTargets) : {}) };
     } catch (error) {
@@ -328,10 +341,9 @@ export class ReederManagement {
 
   async #editTagGroup(input, change, before) {
     const { steps } = change.command;
-    if (!steps.length) throw new ManagementError("empty_tag", "This Reeder tag has no addressable articles.");
     // Reject unusable members before any UI interaction. Rebuild the picker
     // plan from a fresh catalog after each verified article change.
-    for (const command of steps) this.controller.validate?.(command);
+    this.#validate(change.command);
     let completed = 0;
     let snapshot = before;
     try {

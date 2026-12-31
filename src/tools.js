@@ -126,7 +126,7 @@ export function createServer(provider, management, probes) {
       if (management && (input.edit.operation.includes("folder") || input.edit.operation.endsWith("_feed"))) {
         await management.capabilities?.();
       }
-      return previewLibraryEdit(library, input.edit, management?.operations, command => management?.supports?.(command) ?? true);
+      return previewLibraryEdit(library, input.edit, management);
     },
     { fresh: true, requireCurrent: true });
   add("preview_subscription_cleanup", "Simulate ordered folder changes, feed moves, and unsubscribes against one account. Each rejected step is skipped. Shows the projected layout and unsubscribe impact. Define folderRef when creating a folder and refer to it in a later move. No changes are applied.",

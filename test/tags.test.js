@@ -61,8 +61,7 @@ function harness(data, { before, after, onRead } = {}) {
       return { library: new Library(data), status: { stale: false } };
     }
   }, controller, { verificationWaits: [0] });
-  return { calls, manager, preview: input => previewLibraryEdit(new Library(data), input,
-    manager.operations, command => manager.supports(command)) };
+  return { calls, manager, preview: input => previewLibraryEdit(new Library(data), input, manager) };
 }
 
 test("creating and tagging a saved copy resolves the ID, preserves its source and is idempotent", async () => {
@@ -70,6 +69,7 @@ test("creating and tagging a saved copy resolves the ID, preserves its source an
   const { calls, manager, preview } = harness(data);
   const create = { operation: "create_tag", title: "Research", accountId: later };
   assert.equal(preview(create).writeAvailable, false);
+  assert.match(preview(create).writeUnavailableReason, /first article/u);
   await assert.rejects(manager.perform(create), /first article/u);
   const request = { ...create, articleId: "a" };
   assert.equal(preview(request).writeAvailable, true);
@@ -130,8 +130,10 @@ test("all members are validated before a grouped tag edit opens Reeder", async (
       data.tags[0].title = "Topic 2";
       data.tags[1].title = "Topic 10";
     }
-    const { calls, manager } = harness(data);
-    await assert.rejects(manager.perform({ operation: "delete_tag", tagId: "old" }), ManagementError);
+    const { calls, manager, preview } = harness(data);
+    const edit = { operation: "delete_tag", tagId: "old" };
+    if (mismatch !== "missing") assert.match(preview(edit).writeUnavailableReason, /Tag editing/u, mismatch);
+    await assert.rejects(manager.perform(edit), ManagementError);
     assert.equal(calls.length, 0, mismatch);
   }
 });

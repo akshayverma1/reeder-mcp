@@ -327,6 +327,7 @@ test("the full MCP reports exactly its registered writes, guards sidebar actions
   }
   const preview = await call("preview_library_edit", { edit: { operation: "move_feed", feedId: "feed", folderId: null } });
   assert.equal(preview.structuredContent.writeAvailable, false);
+  assert.match(preview.structuredContent.writeUnavailableReason, /macOS access/u);
   assert.equal((await call("remove_feed", { feedId: "feed", confirm: true })).isError, true);
   assert.equal((await call("delete_folder", { folderId: "folder" })).isError, true);
   const refused = await call("remove_feed", { feedId: "feed", confirm: true, confirmUrl: data.feeds[0].url });

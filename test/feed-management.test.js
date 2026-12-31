@@ -33,7 +33,7 @@ function harness(data, mutate, { sidebar = true, stale = false, preflight = true
     await mutate?.(input, requests.length);
   }, async () => preflight);
   const manager = new ReederManagement(provider, controller, { verificationWaits: [0] });
-  const preview = edit => previewLibraryEdit(new Library(data), edit, manager.operations, command => manager.supports(command));
+  const preview = edit => previewLibraryEdit(new Library(data), edit, manager);
   return { manager, provider, requests, preview };
 }
 
@@ -151,7 +151,7 @@ test("renaming accepts a new folder ID only with original membership and deletio
 
 test("unsubscribing requires unique website identity and matching URL even if the submitted ID exists", async () => {
   const data = fixture();
-  const { manager, requests } = harness(data, ({ sidebar }) => {
+  const { manager, requests, preview } = harness(data, ({ sidebar }) => {
     assert.equal(sidebar.action, "remove_feed");
     assert.equal(sidebar.site, "a.test");
     data.feeds.shift();
@@ -163,6 +163,7 @@ test("unsubscribing requires unique website identity and matching URL even if th
   await assert.rejects(manager.perform({ ...edit, confirmUrl: undefined }), /exact current/u);
   await assert.rejects(manager.perform({ ...edit, confirmUrl: data.feeds[1].url }), /confirmed URL/u);
   data.feeds.push({ ...makeFeed("duplicate"), siteURL: "https://a.test/another" });
+  assert.match(preview(edit).writeUnavailableReason, /uniquely identify/u);
   await assert.rejects(manager.perform(edit), /uniquely identify/u);
   data.feeds.pop();
   assert.equal((await manager.perform(edit)).status, "verified");
@@ -173,9 +174,14 @@ test("unsubscribing requires unique website identity and matching URL even if th
 test("sidebar permission failure leaves the UI untouched and other management available", async () => {
   const data = fixture();
   const { manager, preview, requests } = harness(data, request => subscribe(data, request), { sidebar: false });
-  assert.equal((await manager.capabilities()).sidebar, "event_access_required");
   const edit = { operation: "move_feed", feedId: "a", folderId: null };
+  assert.match(preview(edit).writeUnavailableReason, /could not verify access/u);
+  assert.equal((await manager.capabilities()).sidebar, "event_access_required");
   assert.equal(preview(edit).writeAvailable, false);
+  assert.match(preview(edit).writeUnavailableReason, /macOS access/u);
+  const noChange = preview({ ...edit, folderId: "old" });
+  assert.equal(noChange.status, "already_set");
+  assert.equal(noChange.writeUnavailableReason, undefined);
   await assert.rejects(manager.perform(edit), /macOS access/u);
   assert.equal(requests.length, 0);
   assert.equal((await manager.perform({ operation: "add_feed", accountId, url: "https://new.test/feed", folderId: "old" })).status, "verified");
